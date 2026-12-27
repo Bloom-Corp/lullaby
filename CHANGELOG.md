@@ -63,6 +63,8 @@ How to upgrade between releases: [site/content/docs/getting-started/upgrading.md
 Changes to how a flow behaves, with no switch (before 1.0 they ship without one; see
 [the compatibility promise](site/content/docs/reference/compatibility.mdx)).
 
+- A missing file under `/assets/` answers `404`; it used to be the app's page with `200`. Static files carry no CORS
+  headers, so a page on another origin can no longer load them with CORS. The API's CORS is unchanged.
 - Access-token verification refuses HS256 tokens while a signing key ring is attached, which the server always does.
   Before, a token signed HS256 with `JWT_SECRET` verified. An HS256 access token issued before the upgrade stops
   working; it lasts at most one access TTL (15 minutes by default) and the client's next refresh (opaque refresh
@@ -312,6 +314,10 @@ Webhooks headers) are planned to go through one before 1.0 (`ROADMAP.md`).
 
 ### Fixed
 
+- A repeat visit to a hosted page, the account pages or the console no longer downloads the whole app again.
+  `/assets/*` is now cached for a year as immutable (the names hold a content hash), other static files revalidate, and
+  HTML stays `no-store`. Static files no longer carry `Vary: origin`, which made Safari download the fonts again on
+  every visit.
 - `lettre` 0.11.26, the email sender. It fixes RUSTSEC-2026-0669 (line breaks in SMTP command arguments allowed
   SMTP command injection), RUSTSEC-2026-0668 (CR and LF in custom header names), RUSTSEC-2026-0666 (quadratic line-ending
   conversion, a denial of service), RUSTSEC-2026-0665 (`FileTransport` path traversal; Lullaby doesn't use it) and

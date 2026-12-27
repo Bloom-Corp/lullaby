@@ -1781,8 +1781,60 @@ pub fn create_router_recorded(state: AppState) -> (Router, Vec<Recorded>) {
     (router, recorded)
 }
 
-/// The `Cache-Control` of `/fonts/*`: the files' names hold their content hash.
-const IMMUTABLE_FONT_CACHE_CONTROL: &str = "public, max-age=31536000, immutable";
+/// The `Cache-Control` of `/assets/*` and `/fonts/*`: the files' names hold their content hash.
+const IMMUTABLE_CACHE_CONTROL: &str = "public, max-age=31536000, immutable";
+
+/// The `Cache-Control` of the other static files: kept by the browser, checked with the server before each use.
+const REVALIDATE_CACHE_CONTROL: &str = "public, no-cache";
+
+/// Marks a response that is a file of the static directory, for [`no_cors_on_static_files`].
+#[derive(Clone, Copy)]
+struct StaticFile;
+
+/// Marks the app's page where it is served as the fallback of the static directory.
+#[derive(Clone, Copy)]
+struct AppPage;
+
+/// Sets the caching of a file the static directory answered (200, 206 or 304). Without `public`,
+/// `security_headers` gives a response `no-store`, which is what an error and an HTML file keep.
+fn cache_static_file(mut resp: axum::response::Response, hashed: bool) -> axum::response::Response {
+    let found = resp.status().is_success() || resp.status() == axum::http::StatusCode::NOT_MODIFIED;
+    if !found || resp.extensions().get::<AppPage>().is_some() {
+        return resp;
+    }
+    resp.extensions_mut().insert(StaticFile);
+    let html = resp
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .is_some_and(|v| v.as_bytes().starts_with(b"text/html"));
+    let cache_control = match (hashed, html) {
+        (true, _) => IMMUTABLE_CACHE_CONTROL,
+        (false, false) => REVALIDATE_CACHE_CONTROL,
+        (false, true) => return resp,
+    };
+    resp.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static(cache_control),
+    );
+    resp
+}
+
+/// Takes the CORS layer's headers off static files. The pages load them from their own origin, and `Vary: origin`
+/// makes WebKit download a cached font again. The allow headers go too: a shared cache must not hand the value it
+/// stored for one origin to another. Nothing else sets `Vary` on a file.
+async fn no_cors_on_static_files(
+    req: Request<Body>,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let mut resp = next.run(req).await;
+    if resp.extensions().get::<StaticFile>().is_some() {
+        let headers = resp.headers_mut();
+        headers.remove(header::VARY);
+        headers.remove(header::ACCESS_CONTROL_ALLOW_ORIGIN);
+        headers.remove(header::ACCESS_CONTROL_ALLOW_CREDENTIALS);
+    }
+    resp
+}
 
 /// Assemble the full application: API routes, SPA/static fallback, and the
 /// security-header / request-id / CORS / trace layers.
@@ -1858,7 +1910,7 @@ pub async fn build_app(state: AppState, static_dir: &Path) -> Router {
                 let index = index.clone();
                 async move {
                     let (parts, _) = req.into_parts();
-                    let resp = crate::brand_page::serve(
+                    let mut resp = crate::brand_page::serve(
                         &state,
                         &index,
                         &parts.method,
@@ -1866,35 +1918,25 @@ pub async fn build_app(state: AppState, static_dir: &Path) -> Router {
                         &parts.headers,
                     )
                     .await;
+                    resp.extensions_mut().insert(AppPage);
                     Ok::<_, std::convert::Infallible>(resp)
                 }
             });
+            // Files under these two carry their content hash in the name (vite's output, web/public/fonts/), so
+            // they are never revalidated, and a missing one is a 404, not the app's page: after a deploy an old
+            // page asks for files that are gone.
+            let hashed = uri.path().starts_with("/assets/") || uri.path().starts_with("/fonts/");
+            let files = ServeDir::new(&dir).append_index_html_on_directories(false);
             let result = if uri.path() == "/index.html" {
                 tower::ServiceExt::oneshot(page, req).await
-            } else if uri.path().starts_with("/fonts/") {
-                // Fonts carry their content hash in the file name (web/public/fonts/), so they are cached for a
-                // year and never revalidated. A missing font is a 404, not the single-page app's `index.html`, and
-                // a 404 is never cached. Without `public`, `security_headers` would give the file `no-store`.
-                let files = ServeDir::new(&dir).append_index_html_on_directories(false);
-                tower::ServiceExt::oneshot(files, req).await.map(|resp| {
-                    let cacheable = resp.status().is_success()
-                        || resp.status() == axum::http::StatusCode::NOT_MODIFIED;
-                    let mut resp = resp.map(Body::new);
-                    if cacheable {
-                        resp.headers_mut().insert(
-                            header::CACHE_CONTROL,
-                            HeaderValue::from_static(IMMUTABLE_FONT_CACHE_CONTROL),
-                        );
-                    }
-                    resp
-                })
-            } else {
-                let files = ServeDir::new(&dir)
-                    .append_index_html_on_directories(false)
-                    .fallback(page);
+            } else if hashed {
                 tower::ServiceExt::oneshot(files, req)
                     .await
-                    .map(|resp| resp.map(Body::new))
+                    .map(|resp| cache_static_file(resp.map(Body::new), hashed))
+            } else {
+                tower::ServiceExt::oneshot(files.fallback(page), req)
+                    .await
+                    .map(|resp| cache_static_file(resp.map(Body::new), hashed))
             };
             match result {
                 Ok(resp) => resp,
@@ -1934,6 +1976,8 @@ pub async fn build_app(state: AppState, static_dir: &Path) -> Router {
         crate::security_headers::security_headers_middleware,
     ))
     .layer(cors)
+    // Outside CORS, so it sees the headers that layer added.
+    .layer(axum::middleware::from_fn(no_cors_on_static_files))
     .layer(
         TraceLayer::new_for_http()
             .make_span_with(crate::security_headers::make_request_span)

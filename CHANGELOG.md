@@ -63,6 +63,13 @@ How to upgrade between releases: [site/content/docs/getting-started/upgrading.md
 Changes to how a flow behaves, with no switch (before 1.0 they ship without one; see
 [the compatibility promise](site/content/docs/reference/compatibility.mdx)).
 
+- A lost Redis or Dragonfly no longer slows every request. A cache command now waits 1 second (was 3); after a timeout
+  or a dropped connection every cache call fails at once while one background task reconnects, so sign-in answers
+  without waiting instead of taking 18 seconds or ending in `408`, and a connection that died silently is replaced
+  instead of being used for ever. After a connection that was closed, cache calls first wait up to half a second for
+  the replacement, so an idle cut or a failover does not refuse the next request. The fallbacks and refusals are the
+  ones a timeout had before. A cache that stays slower than 1 second a command now counts as unreachable, and
+  `/health/detailed` and `lullaby_cache_available` report a lost cache as unavailable (they said it was up).
 - Access-token verification refuses HS256 tokens while a signing key ring is attached, which the server always does.
   Before, a token signed HS256 with `JWT_SECRET` verified. An HS256 access token issued before the upgrade stops
   working; it lasts at most one access TTL (15 minutes by default) and the client's next refresh (opaque refresh

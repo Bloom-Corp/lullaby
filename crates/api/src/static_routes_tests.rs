@@ -1,7 +1,8 @@
 //! The static files the router serves. `/assets/*` and `/fonts/*` carry their content hash in the file name, so they
 //! are cached for a year as immutable, and a missing one is a 404 that is never cached. Other files revalidate. The
 //! app's page keeps the `no-store` that `security_headers` gives every response without a `public` `Cache-Control`.
-//! No file carries CORS headers; every other response keeps them. No database is needed.
+//! No file carries CORS headers; every other response keeps them. Scripts and styles of `/assets/*` are sent from
+//! their `.br` or `.gz` sibling when the request accepts it. No database is needed.
 
 use axum::body::Body;
 use axum::http::{header, Method, Request, StatusCode};
@@ -124,15 +125,16 @@ async fn files_carry_no_cors_headers_and_the_api_keeps_them() {
     .await;
     let app = crate::routes::build_app(state, &dir.0).await;
 
-    for path in [
-        "/assets/app.0123abcd.js",
-        "/fonts/face.0123abcd.woff2",
-        "/favicon.svg",
+    // A script or style varies on the encoding it may be sent in, and on nothing else.
+    for (path, vary) in [
+        ("/assets/app.0123abcd.js", "accept-encoding"),
+        ("/fonts/face.0123abcd.woff2", ""),
+        ("/favicon.svg", ""),
     ] {
         let res = send(&app, from_origin(Method::GET, path, None)).await;
         assert_eq!(res.status, StatusCode::OK, "{path}");
+        assert_eq!(header_of(&res, header::VARY), vary, "{path}");
         for name in [
-            header::VARY,
             header::ACCESS_CONTROL_ALLOW_ORIGIN,
             header::ACCESS_CONTROL_ALLOW_CREDENTIALS,
         ] {
@@ -175,4 +177,116 @@ async fn files_carry_no_cors_headers_and_the_api_keeps_them() {
     assert!(res
         .headers
         .contains_key(header::ACCESS_CONTROL_ALLOW_METHODS));
+}
+
+/// Sends `method path` with the given `Accept-Encoding` and `Range`.
+async fn encoded(
+    app: &axum::Router,
+    method: Method,
+    path: &str,
+    accept: &str,
+    range: Option<&str>,
+) -> crate::test_support::TestResponse {
+    let mut req = Request::builder()
+        .method(method)
+        .uri(path)
+        .header(header::ACCEPT_ENCODING, accept);
+    if let Some(range) = range {
+        req = req.header(header::RANGE, range);
+    }
+    send(app, req.body(Body::empty()).unwrap()).await
+}
+
+/// The web build writes `.br` and `.gz` siblings beside the scripts and styles of `/assets/`. They are stand-ins
+/// here (the server never reads inside them), so no web build is needed.
+#[tokio::test]
+async fn assets_are_sent_precompressed_and_nothing_else_is() {
+    let dir = StaticDir::new();
+    for (file, body) in [
+        ("assets/app.0123abcd.js.br", "BROTLI"),
+        ("assets/app.0123abcd.js.gz", "GZIPPED-BYTES"),
+        ("assets/plain.0123abcd.css", "a{}"),
+        ("assets/face.0123abcd.woff2", "wOF2"),
+        // Never used: these names carry no content hash, so a sibling could be stale.
+        ("assets/face.0123abcd.woff2.br", "STALE"),
+        ("favicon.svg.br", "STALE"),
+        ("index.html.br", "STALE"),
+        ("docs.html.br", "STALE"),
+    ] {
+        std::fs::write(dir.0.join(file), body).unwrap();
+    }
+    let app = crate::routes::build_app(test_state().await, &dir.0).await;
+    let js = "/assets/app.0123abcd.js";
+
+    for (accept, coding, body) in [
+        ("gzip, deflate, br, zstd", "br", "BROTLI"),
+        ("gzip, deflate", "gzip", "GZIPPED-BYTES"),
+        ("br;q=0, gzip", "gzip", "GZIPPED-BYTES"),
+        ("identity", "", "export {}"),
+        ("", "", "export {}"),
+    ] {
+        for method in [Method::GET, Method::HEAD] {
+            let res = encoded(&app, method.clone(), js, accept, None).await;
+            assert_eq!(res.status, StatusCode::OK, "{accept}");
+            assert_eq!(
+                header_of(&res, header::CONTENT_ENCODING),
+                coding,
+                "{accept}"
+            );
+            assert_eq!(header_of(&res, header::VARY), "accept-encoding", "{accept}");
+            assert_eq!(
+                header_of(&res, header::CONTENT_LENGTH),
+                body.len().to_string(),
+                "{method} {accept}"
+            );
+            assert!(header_of(&res, header::CONTENT_TYPE).contains("javascript"));
+            assert_eq!(header_of(&res, header::CACHE_CONTROL), IMMUTABLE);
+            if method == Method::GET {
+                assert_eq!(res.body, body.as_bytes(), "{accept}");
+            }
+        }
+    }
+
+    // A range counts the bytes of the representation the request selects.
+    let part = encoded(&app, Method::GET, js, "br", Some("bytes=1-3")).await;
+    assert_eq!(part.status, StatusCode::PARTIAL_CONTENT);
+    assert_eq!(header_of(&part, header::CONTENT_ENCODING), "br");
+    assert_eq!(header_of(&part, header::CONTENT_RANGE), "bytes 1-3/6");
+    assert_eq!(header_of(&part, header::VARY), "accept-encoding");
+    assert_eq!(part.body, b"ROT");
+    let past = encoded(&app, Method::GET, js, "br", Some("bytes=600-700")).await;
+    assert_eq!(past.status, StatusCode::RANGE_NOT_SATISFIABLE);
+    assert_eq!(header_of(&past, header::CONTENT_ENCODING), "");
+
+    // A file the build wrote no sibling for is sent as it is.
+    let plain = encoded(
+        &app,
+        Method::GET,
+        "/assets/plain.0123abcd.css",
+        "br, gzip",
+        None,
+    )
+    .await;
+    assert_eq!(plain.status, StatusCode::OK);
+    assert_eq!(plain.body, b"a{}");
+    assert_eq!(header_of(&plain, header::CONTENT_ENCODING), "");
+    assert_eq!(header_of(&plain, header::VARY), "accept-encoding");
+
+    // A missing asset stays a 404, and fonts, un-hashed files and HTML are never negotiated.
+    let gone = encoded(&app, Method::GET, "/assets/gone.9999ffff.js", "br", None).await;
+    assert_eq!(gone.status, StatusCode::NOT_FOUND);
+    assert_eq!(header_of(&gone, header::CONTENT_ENCODING), "");
+    for path in [
+        "/assets/face.0123abcd.woff2",
+        "/favicon.svg",
+        "/docs.html",
+        "/index.html",
+        "/universal-login",
+    ] {
+        let res = encoded(&app, Method::GET, path, "br, gzip", None).await;
+        assert_eq!(res.status, StatusCode::OK, "{path}");
+        assert_eq!(header_of(&res, header::CONTENT_ENCODING), "", "{path}");
+        assert_ne!(res.body, b"STALE", "{path}");
+        assert!(!header_of(&res, header::VARY).contains("accept-encoding"));
+    }
 }

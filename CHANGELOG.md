@@ -312,6 +312,12 @@ Webhooks headers) are planned to go through one before 1.0 (`ROADMAP.md`).
 
 ### Fixed
 
+- An audit event is appended to the chain in one SQL statement instead of a transaction of several. Before, the one
+  chain head stayed locked over about five network round trips, which capped audited requests (sign-in, refresh,
+  logout, admin and SCIM changes) across all replicas at a few tens a second on a database a few milliseconds away,
+  and a connection that vanished mid-write kept the head locked until PostgreSQL gave up on it (two hours by default),
+  stalling audited requests and losing their events. The stored rows, their hashes and `GET /admin/audit/verify` are
+  unchanged, there is no migration, and old and new servers can write the chain side by side.
 - `lettre` 0.11.26, the email sender. It fixes RUSTSEC-2026-0669 (line breaks in SMTP command arguments allowed
   SMTP command injection), RUSTSEC-2026-0668 (CR and LF in custom header names), RUSTSEC-2026-0666 (quadratic line-ending
   conversion, a denial of service), RUSTSEC-2026-0665 (`FileTransport` path traversal; Lullaby doesn't use it) and

@@ -16,6 +16,10 @@ use lullaby_storage::Storage;
 use tokio::sync::Barrier;
 use uuid::Uuid;
 
+/// `expire_due` revokes every overdue link in the shared database. A test that calls it, or that
+/// needs its own overdue link to stay unrevoked, holds this lock.
+static OVERDUE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 struct Env {
     storage: Storage,
     raw: sqlx::PgPool,
@@ -150,6 +154,7 @@ async fn two_concurrent_issues_leave_one_active_link() {
 #[tokio::test(flavor = "multi_thread")]
 async fn issue_revokes_the_previous_with_reason_replaced_even_if_expired() {
     let Some(env) = env().await else { return };
+    let _overdue = OVERDUE.lock().await;
     let org = org(&env).await;
     let old = issue(&env, &org, 7).await;
     // The old link expired two days ago and nobody revoked it.
@@ -787,6 +792,7 @@ async fn completing_revokes_as_completed_ends_the_sessions_and_only_once() {
 #[tokio::test(flavor = "multi_thread")]
 async fn expire_due_revokes_only_expired_links_ends_their_sessions_and_frees_the_org() {
     let Some(env) = env().await else { return };
+    let _overdue = OVERDUE.lock().await;
     let (expired_org, live_org) = (org(&env).await, org(&env).await);
     let expired = issue(&env, &expired_org, 7).await;
     let live = issue(&env, &live_org, 7).await;

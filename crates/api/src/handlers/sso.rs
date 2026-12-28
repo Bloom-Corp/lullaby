@@ -79,6 +79,27 @@ impl From<Organization> for OrganizationResponse {
     }
 }
 
+/// An item of `GET /organizations`: the organization and the caller's own seat in it. The three
+/// `my_*` fields (additive) are there when the caller may read the organization's member list
+/// (an active seat, or platform admin power) and absent otherwise, so a suspended or invited
+/// member learns no more here than from that list.
+#[derive(Debug, Serialize)]
+pub struct MyOrganizationResponse {
+    #[serde(flatten)]
+    pub organization: OrganizationResponse,
+    #[serde(flatten, skip_serializing_if = "Option::is_none")]
+    pub seat: Option<MySeat>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct MySeat {
+    pub my_status: MemberStatus,
+    /// Template role names.
+    pub my_roles: Vec<String>,
+    /// What the caller holds here, parent organizations included.
+    pub my_scopes: Vec<String>,
+}
+
 #[derive(Debug, Deserialize)]
 pub struct UpdateOrganizationRequest {
     pub name: Option<String>,
@@ -626,21 +647,29 @@ pub async fn archive_organization(
 pub async fn list_user_organizations(
     State(state): State<AppState>,
     axum::Extension(user_id): axum::Extension<Uuid>,
-) -> Result<Json<Vec<OrganizationResponse>>, ApiError> {
-    let org_store = state.storage.organizations();
-    let mut org_ids = org_store.get_user_organizations(user_id).await?;
-    // A bound session lists only its own organization.
+) -> Result<Json<Vec<MyOrganizationResponse>>, ApiError> {
+    let platform_admin = is_platform_admin(&state, user_id).await?;
+    // A bound session lists only its own organization, and reads no other.
     let binding = crate::sso_binding::current_or_none();
-    org_ids.retain(|id| binding.allows_org(*id));
+    let memberships = state
+        .storage
+        .organizations()
+        .memberships_of_user(user_id, move |id| binding.allows_org(id))
+        .await?;
 
-    let mut orgs = Vec::new();
-    for id in org_ids {
-        if let Some(org) = org_store.get_organization(id).await? {
-            orgs.push(org.into());
-        }
-    }
-
-    Ok(Json(orgs))
+    Ok(Json(
+        memberships
+            .into_iter()
+            .map(|m| MyOrganizationResponse {
+                seat: (platform_admin || m.status == MemberStatus::Active).then_some(MySeat {
+                    my_status: m.status,
+                    my_roles: m.roles,
+                    my_scopes: m.scopes,
+                }),
+                organization: m.organization.into(),
+            })
+            .collect(),
+    ))
 }
 
 // ============================================================================

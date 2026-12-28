@@ -1,3 +1,4 @@
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use chrono::{DateTime, Duration, Utc};
@@ -64,6 +65,27 @@ fn is_unique_violation(e: &sqlx::Error) -> bool {
     e.as_database_error()
         .and_then(|d| d.code())
         .is_some_and(|c| c == "23505")
+}
+
+/// One of the organizations a user belongs to, with that user's own seat in it.
+#[derive(Debug, Clone)]
+pub struct OwnMembership {
+    pub organization: Organization,
+    /// The status of the direct seat.
+    pub status: MemberStatus,
+    /// The seat's template role names, as [`OrganizationMember::roles`] carries them.
+    pub roles: Vec<String>,
+    /// The same set [`OrganizationStore::effective_scopes`] returns for this organization.
+    pub scopes: Vec<String>,
+}
+
+#[derive(sqlx::FromRow)]
+struct OwnMembershipRow {
+    #[sqlx(flatten)]
+    organization: OrgRow,
+    seat_status: String,
+    role_names: Vec<String>,
+    legacy_roles: serde_json::Value,
 }
 
 /// One organization in the platform admin list.
@@ -1321,19 +1343,71 @@ impl OrganizationStore {
         .map_err(|e| Error::Storage(format!("Failed to list member contacts: {}", e)))
     }
 
-    /// The organizations the user belongs to, in any member status. Archived organizations are
-    /// left out: an archived organization is not a membership.
-    pub async fn get_user_organizations(&self, user_id: Uuid) -> Result<Vec<Uuid>> {
-        let rows: Vec<(Uuid,)> = sqlx::query_as(
-            "SELECT om.organization_id FROM organization_members om \
-                 JOIN organizations o ON o.id = om.organization_id \
-                 WHERE om.user_id = $1 AND o.status <> 'archived'",
-        )
-        .bind(user_id)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(|e| Error::Storage(format!("Failed to get user orgs: {}", e)))?;
-        Ok(rows.into_iter().map(|r| r.0).collect())
+    /// The organizations `user_id` holds a seat in, without the archived ones, each with that
+    /// seat, oldest seat first. Two statements however many there are.
+    ///
+    /// An organization `listed` refuses is dropped before it is read into an [`Organization`], so
+    /// its sealed SSO configuration is never opened. Its seat still counts towards the scopes
+    /// inherited by the organizations below it.
+    pub async fn memberships_of_user(
+        &self,
+        user_id: Uuid,
+        listed: impl Fn(Uuid) -> bool + Send,
+    ) -> Result<Vec<OwnMembership>> {
+        let sql = format!(
+            "SELECT {ORG_COLUMNS_O}, om.status AS seat_status, om.roles AS legacy_roles, \
+                 COALESCE((SELECT array_agg(r.name ORDER BY r.name) \
+                     FROM organization_member_roles mr JOIN roles r ON r.id = mr.role_id \
+                     WHERE mr.organization_id = om.organization_id AND mr.user_id = om.user_id), \
+                     ARRAY[]::TEXT[]) AS role_names \
+                 FROM organization_members om JOIN organizations o ON o.id = om.organization_id \
+                 WHERE om.user_id = $1 \
+                 ORDER BY om.joined_at, o.name, o.id"
+        );
+        let rows = sqlx::query_as::<_, OwnMembershipRow>(&sql)
+            .bind(user_id)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| Error::Storage(format!("Failed to list memberships: {}", e)))?;
+        // Every seat counts towards inheritance, so rows are dropped only after.
+        let active: HashSet<Uuid> = rows
+            .iter()
+            .filter(|r| MemberStatus::from_db(&r.seat_status) == MemberStatus::Active)
+            .map(|r| r.organization.id)
+            .collect();
+        let seats: Vec<Uuid> = active.iter().copied().collect();
+        let sql = format!(
+            "SELECT DISTINCT ms.organization_id, ms.scope FROM ({scopes}) ms",
+            scopes = seat_scopes_sql("(SELECT $2::uuid[])", "$1"),
+        );
+        let granted: Vec<(Uuid, String)> = sqlx::query_as(&sql)
+            .bind(user_id)
+            .bind(&seats)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| Error::Storage(format!("Failed to load seat scopes: {}", e)))?;
+        let mut held: HashMap<Uuid, Vec<String>> = HashMap::new();
+        for (org, scope) in granted {
+            if active.contains(&org) {
+                held.entry(org).or_default().push(scope);
+            }
+        }
+        rows.into_iter()
+            .filter(|r| {
+                OrganizationStatus::from_db(&r.organization.status) != OrganizationStatus::Archived
+                    && listed(r.organization.id)
+            })
+            .map(|row| {
+                let organization = self.org(row.organization)?;
+                let scopes = inherited_scopes(&held, organization.id, &organization.path);
+                Ok(OwnMembership {
+                    status: MemberStatus::from_db(&row.seat_status),
+                    roles: role_names_or_legacy(row.role_names, row.legacy_roles),
+                    scopes,
+                    organization,
+                })
+            })
+            .collect()
     }
 
     // ==================== Domain Verification ====================
@@ -3177,15 +3251,33 @@ struct MemberRow {
     custom_roles: serde_json::Value,
 }
 
+/// `organization_member_roles` is the source; the older array only fills in for members the new
+/// table has no rows for.
+fn role_names_or_legacy(role_names: Vec<String>, legacy_roles: serde_json::Value) -> Vec<String> {
+    if role_names.is_empty() {
+        serde_json::from_value::<Vec<String>>(legacy_roles).unwrap_or_default()
+    } else {
+        role_names
+    }
+}
+
+/// What the seats in `held` grant on the organization `id` at `path`: its own seat's scopes and
+/// those of every ancestor's, sorted and distinct.
+fn inherited_scopes(held: &HashMap<Uuid, Vec<String>>, id: Uuid, path: &str) -> Vec<String> {
+    let mut scopes: Vec<String> = std::iter::once(id)
+        .chain(path.split('/').filter_map(|p| Uuid::parse_str(p).ok()))
+        .filter_map(|org| held.get(&org))
+        .flatten()
+        .cloned()
+        .collect();
+    scopes.sort();
+    scopes.dedup();
+    scopes
+}
+
 impl From<MemberRow> for OrganizationMember {
     fn from(r: MemberRow) -> Self {
-        // organization_member_roles is the source; the older array only fills in for members
-        // the new table has no rows for.
-        let roles = if r.role_names.is_empty() {
-            serde_json::from_value::<Vec<String>>(r.legacy_roles).unwrap_or_default()
-        } else {
-            r.role_names
-        };
+        let roles = role_names_or_legacy(r.role_names, r.legacy_roles);
         OrganizationMember {
             id: r.id,
             organization_id: r.organization_id,

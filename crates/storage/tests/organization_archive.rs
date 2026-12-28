@@ -69,6 +69,17 @@ async fn role_names(store: &OrganizationStore, org: Uuid, user: Uuid) -> Vec<Str
     names
 }
 
+/// The organizations `GET /organizations` lists for `user`.
+async fn listed(store: &OrganizationStore, user: Uuid) -> Vec<Uuid> {
+    store
+        .memberships_of_user(user, |_| true)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|m| m.organization.id)
+        .collect()
+}
+
 async fn pending_seats(pool: &PgPool, org: Uuid) -> i64 {
     sqlx::query_scalar(
         "SELECT COUNT(*) FROM authz_outbox WHERE kind = 'membership' AND organization_id = $1 \
@@ -150,11 +161,7 @@ async fn archive_keeps_everything_records_who_and_restore_brings_it_back() {
     assert_eq!(pending_seats(&pool, org.id).await, members_before as i64);
 
     // Inert: not a membership, no seat in the user's tenants, no org context.
-    assert!(!store
-        .get_user_organizations(member)
-        .await
-        .unwrap()
-        .contains(&org.id));
+    assert!(!listed(&store, member).await.contains(&org.id));
     assert!(store.user_tenants(member, 10).await.unwrap().0.is_empty());
     assert!(storage
         .rbac()
@@ -185,11 +192,7 @@ async fn archive_keeps_everything_records_who_and_restore_brings_it_back() {
     );
     assert_eq!(role_names(&store, org.id, member).await, roles_before);
     assert_eq!(pending_seats(&pool, org.id).await, members_before as i64);
-    assert!(store
-        .get_user_organizations(member)
-        .await
-        .unwrap()
-        .contains(&org.id));
+    assert!(listed(&store, member).await.contains(&org.id));
     assert_eq!(store.user_tenants(member, 10).await.unwrap().0.len(), 1);
     assert!(storage
         .rbac()

@@ -14,17 +14,17 @@ interface Membership {
   org: AccountOrgBrief
   kind?: string
   roles: string[]
-  /** `active` through a direct or inherited membership, `inactive` when the server refuses the member list. */
+  /** The seat's status; `inactive` when the list carries none (a seat that may not read the organization). */
   status: 'active' | 'invited' | 'suspended' | 'inactive'
-  inherited: boolean
   canManage: boolean
 }
 
 const MANAGE_SCOPES = ['org:members:write', 'org:settings:write']
+/** Rows drawn at a time: thousands at once freeze a slow device. */
+const ROWS_PER_STEP = 100
 
 export function MyOrganizations() {
   const [state] = useAuth()
-  const userId = state.user?.id
   const [rows, setRows] = useState<Membership[]>([])
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
@@ -32,6 +32,7 @@ export function MyOrganizations() {
   const [switching, setSwitching] = useState('')
   const [activeOrg, setActiveOrg] = useState<string | null>(null)
   const [leaving, setLeaving] = useState('')
+  const [shown, setShown] = useState(ROWS_PER_STEP)
   const { confirm, dialog } = useConfirm()
 
   const load = useCallback(async () => {
@@ -42,31 +43,28 @@ export function MyOrganizations() {
       ])
       setActiveOrg(current.activeOrg)
       const fromProfile = new Map(current.tenants.map((t) => [t.id, t]))
-      const built = await Promise.all(orgs.map(async (org): Promise<Membership> => {
-        const [members, scopes, tree] = await Promise.allSettled([
-          accountOrgs.members(org.id),
-          accountOrgs.scopes(org.id),
-          accountOrgs.tree(org.id),
-        ])
-        const tenant = fromProfile.get(org.id)
-        const mine = members.status === 'fulfilled' ? members.value.find((m) => m.user_id === userId) : undefined
-        const mine_scopes = scopes.status === 'fulfilled' ? scopes.value.my_scopes : (tenant?.scopes ?? [])
+      // The list carries the caller's own seat: no request per organization.
+      const built = orgs.map((org): Membership => {
+        // A server still on the previous release sends no seat; the profile has up to 20 active ones.
+        const tenant = org.my_status ? undefined : fromProfile.get(org.id)
+        const scopes = org.my_scopes ?? tenant?.scopes ?? []
         return {
           org,
-          kind: tree.status === 'fulfilled' ? tree.value.tree.kind : tenant?.kind,
-          roles: mine?.roles ?? tenant?.roles ?? [],
-          status: members.status === 'fulfilled' ? (mine?.status ?? 'active') : (tenant ? 'active' : 'inactive'),
-          inherited: members.status === 'fulfilled' && !mine,
-          canManage: state.isAdmin || mine_scopes.some((s) => MANAGE_SCOPES.includes(s)),
+          kind: org.my_status ? org.kind : tenant?.kind,
+          roles: org.my_roles ?? tenant?.roles ?? [],
+          status: org.my_status ?? (tenant ? 'active' : 'inactive'),
+          canManage: state.isAdmin || scopes.some((s) => MANAGE_SCOPES.includes(s)),
         }
-      }))
-      setRows(built)
+      })
+      // The current organization goes first, so it is never behind "Show more".
+      const first = (row: Membership) => Number(row.org.id === current.activeOrg)
+      setRows(built.sort((a, b) => first(b) - first(a)))
     } catch (err) {
       setError(errText(err))
     } finally {
       setLoading(false)
     }
-  }, [userId, state.isAdmin])
+  }, [state.isAdmin])
 
   useEffect(() => { load() }, [load])
 
@@ -113,7 +111,7 @@ export function MyOrganizations() {
         <SoftSection title="Memberships" footnote="Switch changes the organization your account is acting in.">
           <Tray>
             <SoftList>
-              {rows.map((row) => {
+              {rows.slice(0, shown).map((row) => {
                 const isCurrent = activeOrg === row.org.id
                 return (
                   <SoftListRow
@@ -130,7 +128,6 @@ export function MyOrganizations() {
                     subtitle={
                       <span className="flex flex-wrap items-center gap-1.5">
                         <RoleList roles={row.roles} />
-                        {row.inherited && <span>via parent organization</span>}
                       </span>
                     }
                     trailing={
@@ -140,12 +137,12 @@ export function MyOrganizations() {
                             Manage
                           </Link>
                         )}
-                        {row.status === 'active' && !row.inherited && (
+                        {row.status === 'active' && (
                           <Button variant="outline" size="sm" disabled={isCurrent || switching === row.org.id} onClick={() => switchTo(row)} loading={switching === row.org.id}>
                             <ArrowLeftRight /> Switch
                           </Button>
                         )}
-                        {row.status !== 'inactive' && !row.inherited && (
+                        {row.status !== 'inactive' && (
                           <Button
                             variant="ghost"
                             size="sm"
@@ -164,6 +161,9 @@ export function MyOrganizations() {
               })}
             </SoftList>
           </Tray>
+          {shown < rows.length && (
+            <div><Button variant="outline" onClick={() => setShown((n) => n + ROWS_PER_STEP)}>Show more ({rows.length - shown} left)</Button></div>
+          )}
         </SoftSection>
       ) : error ? null : (
         <EmptyState title="You aren't a member of any organization">Organizations you join appear here.</EmptyState>

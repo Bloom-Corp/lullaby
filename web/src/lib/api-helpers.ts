@@ -1285,6 +1285,11 @@ export interface AccountOrgBrief {
   domains: string[]
   has_sso: boolean
   created_at: string
+  kind: AccountOrgKind
+  /** The caller's own seat: its status, template roles and scopes (parents included). Absent unless the seat is active (or the caller is a platform admin). */
+  my_status?: 'active' | 'invited' | 'suspended'
+  my_roles?: string[]
+  my_scopes?: string[]
 }
 
 export interface AccountOrgSummary {

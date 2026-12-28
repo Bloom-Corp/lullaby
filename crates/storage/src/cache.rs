@@ -15,7 +15,7 @@ use redis::{AsyncCommands, AsyncConnectionConfig, RedisError, RedisResult};
 use std::future::Future;
 use std::sync::{Arc, PoisonError, RwLock, Weak};
 use std::time::{Duration, Instant};
-use tokio::sync::watch;
+use tokio::sync::{oneshot, watch};
 
 /// The capped set of last-seen times of [`CacheStore::recent_add`]. `KEYS[1]` is the sorted set;
 /// `ARGV` is the member, now (whole seconds), the span in seconds and the cap. It drops members
@@ -44,14 +44,10 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 /// connection is lost, and the caller's fallback is better than waiting. It is well above what a
 /// slow but working cache takes, so that one is left alone.
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(1);
-/// The whole first connect at boot (`BOOT_ATTEMPTS` attempts and the pauses between them).
-const BOOT_CONNECT_BUDGET: Duration = Duration::from_secs(10);
-const BOOT_ATTEMPTS: u32 = 3;
-const BOOT_PAUSE: Duration = Duration::from_millis(500);
-/// Retry pauses while nothing has answered since boot.
-const RECONNECT_FIRST_DELAY: Duration = Duration::from_secs(5);
-const RECONNECT_MAX_DELAY: Duration = Duration::from_secs(60);
-/// Retry pauses after a working connection was lost: short, so recovery is noticed quickly.
+/// How long `connect_url` waits for the first attempt. A healthy cache connects well within it; a
+/// cache that does not answer holds boot no longer than this.
+const BOOT_WAIT: Duration = Duration::from_secs(2);
+/// Retry pauses, at boot and after a lost connection: short, so recovery is noticed quickly.
 const PROBE_FIRST_PAUSE: Duration = Duration::from_millis(100);
 const PROBE_MAX_PAUSE: Duration = Duration::from_secs(1);
 /// How long after a closed connection commands wait for the first attempt to replace it. Counted
@@ -127,26 +123,43 @@ async fn connect_once(client: &redis::Client) -> RedisResult<MultiplexedConnecti
         .await
 }
 
-async fn try_connect(client: &redis::Client) -> std::result::Result<MultiplexedConnection, String> {
-    let attempts = async {
-        let mut attempt = 1;
-        loop {
-            match connect_once(client).await {
-                Ok(conn) => return Ok(conn),
-                Err(e) if attempt >= BOOT_ATTEMPTS => return Err(e.to_string()),
-                Err(_) => tokio::time::sleep(BOOT_PAUSE).await,
+/// The first connection, made off the boot path: one attempt after another, with a short capped
+/// pause, until one succeeds or the store is gone. The link stays `Never` until then.
+/// `first_attempt` is dropped once the first attempt has ended, which releases `connect_url`.
+async fn first_connect(
+    slot: Weak<RwLock<Link>>,
+    client: redis::Client,
+    first_attempt: oneshot::Sender<()>,
+) {
+    let mut first_attempt = Some(first_attempt);
+    let mut logged: Option<Instant> = None;
+    let mut pause = PROBE_FIRST_PAUSE;
+    while slot.strong_count() > 0 {
+        match connect_once(&client).await {
+            Ok(conn) => {
+                if let Some(slot) = slot.upgrade() {
+                    set_link(&slot, Link::up(client, conn, 0, false));
+                    tracing::info!("Connected to Dragonfly/Redis cache");
+                }
+                return;
             }
-            attempt += 1;
+            Err(e) => {
+                if logged.is_none() {
+                    tracing::error!(
+                        "Failed to connect to cache: {} — falling back to PostgreSQL and retrying in the background",
+                        e
+                    );
+                    logged = Some(Instant::now());
+                } else if logged.is_some_and(|at| at.elapsed() >= OUTAGE_LOG_EVERY) {
+                    tracing::warn!(error = %e, "Cache still unavailable");
+                    logged = Some(Instant::now());
+                }
+                drop(first_attempt.take());
+                tokio::time::sleep(pause).await;
+                pause = (pause * 2).min(PROBE_MAX_PAUSE);
+            }
         }
-    };
-    tokio::time::timeout(BOOT_CONNECT_BUDGET, attempts)
-        .await
-        .unwrap_or_else(|_| {
-            Err(format!(
-                "no answer within {}s",
-                BOOT_CONNECT_BUDGET.as_secs()
-            ))
-        })
+    }
 }
 
 /// A new connection that answers `PING` in time.
@@ -269,11 +282,12 @@ impl CacheStore {
         Self::connect_url(&url, config.default_ttl_secs).await
     }
 
-    /// Connect to `url` without ever waiting on it for long. Each attempt and each command time
-    /// out (`CONNECT_TIMEOUT`, `COMMAND_TIMEOUT`), so a cache that accepts the connection but
-    /// never answers cannot hang boot or a request. When the first attempt fails, the store starts
-    /// unavailable (callers fall back to PostgreSQL or in-process counters) and a background task
-    /// keeps trying, with a growing pause up to `RECONNECT_MAX_DELAY`, until it connects.
+    /// Connect to `url` without ever waiting on it for long. The connection is made by a
+    /// background task, and this waits for its first attempt, at most `BOOT_WAIT`: a healthy
+    /// cache is connected when this returns, and a refusing or silent one does not hold boot. The
+    /// store then starts unavailable (callers fall back to PostgreSQL or in-process counters) and
+    /// the task keeps trying, at most `PROBE_MAX_PAUSE` apart, until it connects. Each attempt and
+    /// each command time out (`CONNECT_TIMEOUT`, `COMMAND_TIMEOUT`).
     ///
     /// Found 5 Nov 2026: a production Dragonfly restart left Lullaby stuck at boot in
     /// `ConnectionManager::new`, so every replacement container was killed by its health check
@@ -290,37 +304,15 @@ impl CacheStore {
                 return store;
             }
         };
-        match try_connect(&client).await {
-            Ok(conn) => {
-                tracing::info!("Connected to Dragonfly/Redis cache");
-                set_link(&store.link, Link::up(client, conn, 0, false));
-            }
-            Err(e) => {
-                tracing::error!(
-                    "Failed to connect to cache: {} — falling back to PostgreSQL and retrying in the background",
-                    e
-                );
-                let slot = store.link.clone();
-                tokio::spawn(async move {
-                    let mut delay = RECONNECT_FIRST_DELAY;
-                    loop {
-                        tokio::time::sleep(delay).await;
-                        match try_connect(&client).await {
-                            Ok(conn) => {
-                                set_link(&slot, Link::up(client, conn, 0, false));
-                                tracing::info!(
-                                    "Connected to Dragonfly/Redis cache (background retry)"
-                                );
-                                return;
-                            }
-                            Err(e) => {
-                                tracing::warn!(error = %e, retry_in_secs = delay.as_secs(), "cache still unavailable");
-                                delay = (delay * 2).min(RECONNECT_MAX_DELAY);
-                            }
-                        }
-                    }
-                });
-            }
+        let (first_attempt, first_ended) = oneshot::channel();
+        tokio::spawn(first_connect(
+            Arc::downgrade(&store.link),
+            client,
+            first_attempt,
+        ));
+        // Ends when the sender is dropped; the link says how the attempt went.
+        if tokio::time::timeout(BOOT_WAIT, first_ended).await.is_err() {
+            tracing::warn!("The cache has not answered yet; starting without it");
         }
         store
     }
@@ -639,10 +631,10 @@ mod tests {
     use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::SeqCst};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    /// A server that accepts the connection and never answers (the 5 Nov 2026 hang): connect
-    /// gives up within its budget and the store starts unavailable instead of blocking boot.
+    /// A server that accepts the connection and never answers (the 5 Nov 2026 hang): `connect`
+    /// stops waiting after `BOOT_WAIT` and the store starts unavailable instead of holding boot.
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_cache_that_never_answers_does_not_hang_connect() {
+    async fn a_cache_that_never_answers_does_not_hold_connect() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
@@ -652,55 +644,57 @@ mod tests {
             }
         });
         let started = Instant::now();
-        let store = tokio::time::timeout(
-            Duration::from_secs(20),
-            CacheStore::connect_url(&format!("redis://{addr}"), 60),
-        )
-        .await
-        .expect("connect must not hang on a silent cache");
+        let store = CacheStore::connect_url(&format!("redis://{addr}"), 60).await;
+        assert!(
+            started.elapsed() < CONNECT_TIMEOUT,
+            "connect held for {:?}",
+            started.elapsed()
+        );
         assert!(!store.is_available().await);
-        assert!(started.elapsed() <= BOOT_CONNECT_BUDGET + Duration::from_secs(2));
     }
 
-    /// The cache is down at boot and comes up later: the background retry connects without a
-    /// restart. Skipped when no `redis-server` binary is on PATH.
+    /// The cache is down at boot: `connect` returns after the first refusal, and the background
+    /// task picks the cache up soon after it is back, however long it was away.
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_cache_that_comes_up_after_boot_is_picked_up() {
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
+    async fn a_cache_that_comes_up_after_boot_is_picked_up_at_once() {
+        let addr = std::net::TcpListener::bind("127.0.0.1:0")
             .unwrap()
             .local_addr()
-            .unwrap()
-            .port();
-        let store = CacheStore::connect_url(&format!("redis://127.0.0.1:{port}"), 60).await;
+            .unwrap();
+        let started = Instant::now();
+        let store = CacheStore::connect_url(&format!("redis://{addr}"), 60).await;
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "connect held for {:?}",
+            started.elapsed()
+        );
         assert!(!store.is_available().await, "nothing listens yet");
 
-        let Ok(mut child) = std::process::Command::new("redis-server")
-            .args(["--port", &port.to_string(), "--bind", "127.0.0.1"])
-            .args(["--save", "", "--appendonly", "no"])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-        else {
-            eprintln!("skipped: no redis-server binary on PATH");
-            return;
-        };
-        let deadline = Instant::now() + RECONNECT_FIRST_DELAY + Duration::from_secs(15);
-        while !store.is_available().await && Instant::now() < deadline {
-            tokio::time::sleep(Duration::from_millis(250)).await;
-        }
-        let up = store.is_available().await;
-        let wrote = if up {
-            store
-                .set("cache_reconnect_test", "1", 30)
-                .await
-                .unwrap_or(false)
-        } else {
-            false
-        };
-        let _ = child.kill();
-        let _ = child.wait();
-        assert!(up, "the background retry did not connect");
-        assert!(wrote, "the reconnected store does not write");
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+        let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
+        Arc::new(Fake::default()).listen(listener);
+        let back = Instant::now();
+        wait_until_available(&store).await;
+        assert!(
+            back.elapsed() < Duration::from_secs(2),
+            "{:?} after the cache was back",
+            back.elapsed()
+        );
+        assert!(store.set("k", "v", 60).await.unwrap());
+    }
+
+    /// A healthy cache that is slow to reach is still connected when `connect` returns, so the
+    /// first request finds it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_slow_healthy_cache_is_connected_before_connect_returns() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let fake = Arc::new(Fake::default());
+        fake.delay_ms.store(600, SeqCst);
+        fake.listen(listener);
+
+        let store = CacheStore::connect_url(&format!("redis://{addr}"), 60).await;
+        assert!(store.is_available().await);
     }
 
     /// A stand-in cache that speaks just enough of the protocol, with switchable faults.
@@ -724,16 +718,19 @@ mod tests {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
             let fake = Arc::new(Self::default());
-            let server = fake.clone();
-            tokio::spawn(async move {
-                while let Ok((socket, _)) = listener.accept().await {
-                    let n = server.accepted.fetch_add(1, SeqCst);
-                    tokio::spawn(server.clone().serve(socket, n));
-                }
-            });
+            fake.clone().listen(listener);
             let store = CacheStore::connect_url(&format!("redis://{addr}"), 60).await;
             assert!(store.is_available().await);
             (fake, store)
+        }
+
+        fn listen(self: Arc<Self>, listener: tokio::net::TcpListener) {
+            tokio::spawn(async move {
+                while let Ok((socket, _)) = listener.accept().await {
+                    let n = self.accepted.fetch_add(1, SeqCst);
+                    tokio::spawn(self.clone().serve(socket, n));
+                }
+            });
         }
 
         async fn serve(self: Arc<Self>, mut socket: tokio::net::TcpStream, n: usize) {

@@ -63,6 +63,10 @@ How to upgrade between releases: [site/content/docs/getting-started/upgrading.md
 Changes to how a flow behaves, with no switch (before 1.0 they ship without one; see
 [the compatibility promise](site/content/docs/reference/compatibility.mdx)).
 
+- The server no longer waits up to ten seconds for a Redis or Dragonfly that does not answer before it listens: it
+  waits at most two seconds (a refused connection, not at all) and connects in the background. A cache that answers
+  is still connected before the first request. After a start without the cache, attempts are at most a second apart
+  (they grew to a minute), so email and SMS codes work again soon after the cache is back.
 - A lost Redis or Dragonfly no longer slows every request. A cache command now waits 1 second (was 3); after a timeout
   or a dropped connection every cache call fails at once while one background task reconnects, so sign-in answers
   without waiting instead of taking 18 seconds or ending in `408`, and a connection that died silently is replaced

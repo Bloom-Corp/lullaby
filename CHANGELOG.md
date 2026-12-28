@@ -180,6 +180,9 @@ Webhooks headers) are planned to go through one before 1.0 (`ROADMAP.md`).
 
 ### Changed
 
+- The Members tab (account page and console) reads 50 members at a time, with **Load more** and, for an organization
+  larger than one page, a search box. It used to download and draw every member: with 50,000 members the page did not
+  become usable within two minutes.
 - Website: the landing page's top navigation has a Docs mega menu (one column per docs group), a search button with
   the Cmd K hint that opens the docs search, and a menu sheet under 640px. Escape closes each and returns focus.
 - The website's footer ends in a giant "Lullaby" in the title face, cream on ink, whose letters rise into place once
@@ -387,6 +390,9 @@ Webhooks headers) are planned to go through one before 1.0 (`ROADMAP.md`).
 
 ### Added
 
+- `GET /organizations/{org_id}/members` takes optional `limit` (at most 200), `cursor` and `q`. With `limit` it
+  answers one page in join order, the next page's cursor in the `x-next-cursor` header. Without `limit` the answer is
+  the whole list, as before. Migration `011` adds the index the pages read.
 - The console's Branding uploads (logo, logo on dark, icon, background image, font) take a dropped file. A file carried
   over a row pulls it a few pixels toward the pointer; dropping it settles the row, and an image previews at once, its
   grains coming up in about a third of a second. A dropped file the button would not offer is refused with a message. The

@@ -11,16 +11,17 @@ use subtle::ConstantTimeEq;
 use uuid::Uuid;
 
 use lullaby_common::audit::{key as audit_key, AuditActor, AuditEvent, AuditTarget};
+use lullaby_common::headers::NEXT_CURSOR;
 use lullaby_common::{
-    DomainVerification, InviteeKind, MemberRole, MemberStatus, Organization, OrganizationKind,
-    OrganizationMember, OrganizationSettings, OrganizationStatus, SsoConfig, User,
-    VerificationMethod,
+    DomainVerification, Error, InviteeKind, MemberRole, MemberStatus, Organization,
+    OrganizationKind, OrganizationMember, OrganizationSettings, OrganizationStatus, SsoConfig,
+    User, VerificationMethod,
 };
 use lullaby_core::domain_verification::{
     check, instructions as domain_instructions, normalize_domain, DomainError, Outcome, ProbeError,
 };
 use lullaby_storage::organizations::{
-    ArchiveOutcome, DomainVerifyResult, ProfileUpdate, RemoveOutcome,
+    ArchiveOutcome, DomainVerifyResult, MemberPageQuery, ProfileUpdate, RemoveOutcome,
 };
 
 use crate::cookies::with_cookie;
@@ -1599,37 +1600,78 @@ async fn invite_instead(
         .into_response())
 }
 
+/// Largest page of the member list; a higher `limit` answers this many.
+const MAX_MEMBER_PAGE: usize = 200;
+/// Longest member search text.
+const MAX_MEMBER_SEARCH: usize = 100;
+
 pub async fn list_members(
     State(state): State<AppState>,
     axum::Extension(caller_id): axum::Extension<Uuid>,
     Path(org_id): Path<Uuid>,
-) -> Result<Json<Vec<MemberResponse>>, ApiError> {
+    // Pairs, not a struct: a struct answers 400 to a repeated name, and the whole list never did.
+    Query(query): Query<Vec<(String, String)>>,
+) -> Result<(HeaderMap, Json<Vec<MemberResponse>>), ApiError> {
     // Members of the organization (and global admins) only; this used to answer any signed-in
     // user.
     let access = super::organizations::require_member(&state, caller_id, org_id).await?;
-    let members = state
-        .storage
-        .organizations()
-        .list_organization_members(org_id)
-        .await?;
-    let contacts: std::collections::HashMap<Uuid, _> = state
-        .storage
-        .organizations()
-        .list_member_contacts(org_id)
-        .await?
-        .into_iter()
-        .map(|c| (c.user_id, c))
-        .collect();
-
-    Ok(Json(
-        members
+    let store = state.storage.organizations();
+    let mut headers = HeaderMap::new();
+    let param = |name: &str| {
+        let found = query.iter().rev().find(|(key, _)| key == name);
+        found.map(|(_, value)| value.as_str())
+    };
+    // Without `limit` the answer is the whole list, as it always was.
+    let Some(limit) = param("limit") else {
+        let members = store.list_organization_members(org_id).await?;
+        let contacts: std::collections::HashMap<Uuid, _> = store
+            .list_member_contacts(org_id)
+            .await?
+            .into_iter()
+            .map(|c| (c.user_id, c))
+            .collect();
+        let rows = members
             .into_iter()
             .map(|m| {
                 let contact = contacts.get(&m.user_id);
                 MemberResponse::from(m).with_contact(contact, access.is_admin)
             })
-            .collect(),
-    ))
+            .collect();
+        return Ok((headers, Json(rows)));
+    };
+
+    let limit = limit
+        .parse::<usize>()
+        .ok()
+        .filter(|n| *n > 0)
+        .ok_or_else(|| Error::Validation("limit must be a positive number".to_string()))?;
+    let search = param("q").map(str::trim).filter(|q| !q.is_empty());
+    if search.is_some_and(|q| q.chars().count() > MAX_MEMBER_SEARCH || q.contains('\0')) {
+        return Err(Error::Validation("q is not a usable search".to_string()).into());
+    }
+    let page = store
+        .list_organization_members_page(
+            org_id,
+            MemberPageQuery {
+                cursor: param("cursor"),
+                search,
+                search_full_contacts: access.is_admin,
+                limit: limit.min(MAX_MEMBER_PAGE),
+            },
+        )
+        .await?;
+    if let Some(cursor) = page.next_cursor {
+        headers.insert(
+            NEXT_CURSOR,
+            HeaderValue::from_str(&cursor).map_err(ApiError::internal_from)?,
+        );
+    }
+    let rows = page
+        .members
+        .into_iter()
+        .map(|(m, contact)| MemberResponse::from(m).with_contact(contact.as_ref(), access.is_admin))
+        .collect();
+    Ok((headers, Json(rows)))
 }
 
 pub async fn update_member_role(

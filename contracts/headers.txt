@@ -1,6 +1,6 @@
 # The HTTP headers Lullaby reads or sets by contract, and their direction: request (a caller
-# sends it), internal (set between Lullaby's own layers; a caller's copy is dropped) or
-# webhook (sent with a delivery). Exported from HEADERS in crates/common/src/headers.rs.
+# sends it), response (sent with an answer), internal (set between Lullaby's own layers; a
+# caller's copy is dropped) or webhook (sent with a delivery). Exported from HEADERS in crates/common/src/headers.rs.
 # One entry per line: name<TAB>attributes, sorted. Written by `UPDATE_CONTRACTS=1`; see README.md.
 webhook-id	direction=webhook
 webhook-signature	direction=webhook
@@ -13,3 +13,4 @@ x-lullaby-event	direction=webhook
 x-lullaby-forwarder-key	direction=request
 x-lullaby-signature	direction=webhook
 x-lullaby-step-up	direction=request
+x-next-cursor	direction=response

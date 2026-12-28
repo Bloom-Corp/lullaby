@@ -432,8 +432,8 @@ fn headers_match_their_file() {
     check_surface(
         "headers",
         "The HTTP headers Lullaby reads or sets by contract, and their direction: request (a caller\n\
-         sends it), internal (set between Lullaby's own layers; a caller's copy is dropped) or\n\
-         webhook (sent with a delivery). Exported from HEADERS in crates/common/src/headers.rs.",
+         sends it), response (sent with an answer), internal (set between Lullaby's own layers; a\n\
+         caller's copy is dropped) or webhook (sent with a delivery). Exported from HEADERS in crates/common/src/headers.rs.",
         &code,
     );
 }

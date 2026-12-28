@@ -1413,11 +1413,11 @@ pub fn decode_feed_cursor(cursor: &str) -> Option<(DateTime<Utc>, Uuid)> {
     Some((ts, Uuid::parse_str(id).ok()?))
 }
 
-fn encode_cursor(ts: DateTime<Utc>, id: Uuid) -> String {
+pub(crate) fn encode_cursor(ts: DateTime<Utc>, id: Uuid) -> String {
     format!("{}_{}", ts.timestamp_micros(), id)
 }
 
-fn decode_cursor(cursor: &str) -> Option<(DateTime<Utc>, Uuid)> {
+pub(crate) fn decode_cursor(cursor: &str) -> Option<(DateTime<Utc>, Uuid)> {
     let (micros, id) = cursor.split_once('_')?;
     let ts = DateTime::from_timestamp_micros(micros.parse().ok()?)?;
     Some((ts, Uuid::parse_str(id).ok()?))

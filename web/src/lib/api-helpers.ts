@@ -1477,6 +1477,14 @@ export const accountOrgs = {
     orgJson<AccountOrgSummary>('POST', orgPath(id, '/children'), body),
   members: (id: string) => orgJson<AccountOrgMember[]>('GET', orgPath(id, '/members')),
   /**
+   * One page of members in join order. `q` matches the name, the email domain or a whole user id; for a platform
+   * administrator also the address and the phone number. `nextCursor` is null on the last page.
+   */
+  membersPage: async (id: string, { limit, cursor, q }: { limit: number; cursor?: string | null; q?: string }) => {
+    const res = await orgRequest('GET', orgPath(id, `/members${qs({ limit, cursor, q })}`))
+    return { members: (await res.json()) as AccountOrgMember[], nextCursor: res.headers.get('x-next-cursor') }
+  },
+  /**
    * Replaces the member's template roles (`roleNames`) and custom roles (`customRoleIds`); at least one of either kind.
    * Giving or taking away a custom role that holds an administrative scope needs a `console_org_role_change` proof.
    */

@@ -13,6 +13,8 @@ pub const FORWARDER_KEY: &str = "x-lullaby-forwarder-key";
 pub const END_USER_IP: &str = "x-lullaby-end-user-ip";
 /// Request: a step-up proof, minted by `POST /account/step-up`.
 pub const STEP_UP: &str = "x-lullaby-step-up";
+/// Response: the cursor of the next page of a list whose body is a bare array.
+pub const NEXT_CURSOR: &str = "x-next-cursor";
 /// Webhook delivery: Standard Webhooks id (the delivery id).
 pub const WEBHOOK_ID: &str = "webhook-id";
 /// Webhook delivery: Standard Webhooks timestamp (Unix seconds).
@@ -27,14 +29,16 @@ pub const LEGACY_EVENT: &str = "x-lullaby-event";
 pub const LEGACY_DELIVERY: &str = "x-lullaby-delivery";
 
 /// Every header of the contract with its direction: `request` (a caller sends it to Lullaby),
-/// `internal` (Lullaby sets it between its own layers and drops a caller's copy) or `webhook`
-/// (Lullaby sends it with a delivery). Exported to `contracts/headers.txt`.
+/// `response` (Lullaby sends it with an answer), `internal` (Lullaby sets it between its own layers
+/// and drops a caller's copy) or `webhook` (Lullaby sends it with a delivery). Exported to
+/// `contracts/headers.txt`.
 pub const HEADERS: &[(&str, &str)] = &[
     (CLIENT_IP, "direction=internal"),
     (CLIENT_IP_SOURCE, "direction=internal"),
     (FORWARDER_KEY, "direction=request"),
     (END_USER_IP, "direction=request"),
     (STEP_UP, "direction=request"),
+    (NEXT_CURSOR, "direction=response"),
     (WEBHOOK_ID, "direction=webhook"),
     (WEBHOOK_TIMESTAMP, "direction=webhook"),
     (WEBHOOK_SIGNATURE, "direction=webhook"),

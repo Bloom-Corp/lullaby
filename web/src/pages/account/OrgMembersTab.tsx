@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, type FormEvent } from 'react'
+import { useState, useEffect, useLayoutEffect, useCallback, useRef, type FormEvent } from 'react'
 import { ErrorMessage, SuccessMessage } from '@/components/feedback/ErrorMessage'
 import { Button } from '@/components/shadcn/button'
 import { Input } from '@/components/shadcn/input'
@@ -10,10 +10,13 @@ import { fmt } from '@/lib/utils'
 import { adminScopesIn } from '@/lib/customRoles'
 import { Card, EmptyState, ListSkeleton, SegmentedControl, SoftField, SoftList, SoftListRow, SoftSection, TintTag, Tray, RowActions } from '@/components/soft/soft-kit'
 import { InviteResult, RoleList, RolePicker, StatusChip, errText, shortId } from './orgShared'
-import { RoleText, useConfirm } from '@/components/dashboard/shared'
-import { ConfirmDialog } from '@/components/dashboard/shared'
+import { ConfirmDialog, RoleText, SearchField, useConfirm } from '@/components/dashboard/shared'
 
-export function OrgMembersTab({ orgId, orgName, scopes, myUserId, onLeft, isOwner = false }: {
+const PAGE = 50
+/** The server's largest page. */
+const MAX_PAGE = 200
+
+export function OrgMembersTab({ orgId, orgName, scopes, myUserId, onLeft, onOwnershipMoved, isOwner = false }: {
   orgId: string
   /** For the confirmations ("Leave Northwind Traders?"). */
   orgName?: string
@@ -21,12 +24,25 @@ export function OrgMembersTab({ orgId, orgName, scopes, myUserId, onLeft, isOwne
   myUserId?: string
   /** Called after the signed-in person has left this organization. */
   onLeft?: () => void
+  /** Called after ownership has moved, so the page can ask again whether the viewer is still an owner. */
+  onOwnershipMoved?: () => void
   /** An owner, a co-owner or a platform admin: who may give an administrative custom role (the server decides). */
   isOwner?: boolean
 }) {
   const [auth] = useAuth()
-  const [members, setMembers] = useState<AccountOrgMember[]>([])
+  // The rows shown, and the search they answer. Null until the first page arrives.
+  const [list, setList] = useState<{ q: string; members: AccountOrgMember[]; next: string | null } | null>(null)
   const [loading, setLoading] = useState(true)
+  const [loadingMore, setLoadingMore] = useState(false)
+  // A failed read of the first page, and of a further one: each is retried by its own button.
+  const [loadError, setLoadError] = useState('')
+  const [moreError, setMoreError] = useState('')
+  const [query, setQuery] = useState('')
+  const [search, setSearch] = useState('')
+  // Offered once the organization is larger than one page; a small one looks as it did.
+  const [searchable, setSearchable] = useState(false)
+  // Counts the first-page reads: an answer to an older one is dropped.
+  const reads = useRef(0)
   const [error, setError] = useState('')
   const [success, setSuccess] = useState('')
   const [editing, setEditing] = useState<string | null>(null)
@@ -47,22 +63,83 @@ export function OrgMembersTab({ orgId, orgName, scopes, myUserId, onLeft, isOwne
   const [transferError, setTransferError] = useState('')
   const { confirm, dialog } = useConfirm()
 
-  const me = members.find((m) => m.user_id === myUserId)
-  // The server decides; these only hide controls that would be refused.
-  const iAmOwner = me?.role === 'owner'
-  const canTransfer = auth.isAdmin || iAmOwner
+  const members = list?.members ?? []
+  // The viewer's own row counts too: the page's separate owner read can be lost on a bad link.
+  const owner = isOwner || members.some((m) => m.user_id === myUserId && m.role === 'owner')
+  // The server decides; this only hides a control that would be refused.
+  const canTransfer = auth.isAdmin || owner
+  const stale = !!loadError && !!list && list.q !== search
 
-  const load = useCallback(async () => {
+  const load = useCallback(async (limit: number = PAGE) => {
+    const read = ++reads.current
+    setLoading(true); setLoadError(''); setMoreError('')
     try {
-      setMembers(await accountOrgs.members(orgId))
+      // More rows than one answer holds are read page after page, and shown together.
+      const rows: AccountOrgMember[] = []
+      let cursor: string | null = null
+      let wanted = limit
+      do {
+        const page: { members: AccountOrgMember[]; nextCursor: string | null } =
+          await accountOrgs.membersPage(orgId, { limit: Math.min(MAX_PAGE, wanted), q: search, cursor: cursor ?? undefined })
+        if (read !== reads.current) return
+        rows.push(...page.members)
+        cursor = page.nextCursor
+        wanted -= MAX_PAGE
+      } while (cursor && wanted > 0)
+      setList({ q: search, members: rows, next: cursor })
+      if (!search && cursor) setSearchable(true)
     } catch (err) {
-      setError(errText(err))
+      if (read === reads.current) setLoadError(errText(err))
     } finally {
-      setLoading(false)
+      if (read === reads.current) { setLoading(false); setLoadingMore(false) }
     }
-  }, [orgId])
+  }, [orgId, search])
 
   useEffect(() => { load() }, [load])
+
+  useEffect(() => {
+    const timer = setTimeout(() => setSearch(query.trim()), 300)
+    return () => clearTimeout(timer)
+  }, [query])
+
+  const loadMore = async () => {
+    if (!list?.next) return
+    const read = reads.current
+    setLoadingMore(true); setMoreError('')
+    try {
+      const page = await accountOrgs.membersPage(orgId, { limit: PAGE, q: list.q, cursor: list.next })
+      if (read !== reads.current) return
+      // A server without paging (an old replica in a rolling upgrade) answers the whole list: no row twice.
+      setList((l) => {
+        if (!l) return l
+        const shown = new Set(l.members.map((m) => m.user_id))
+        return { q: l.q, members: [...l.members, ...page.members.filter((m) => !shown.has(m.user_id))], next: page.nextCursor }
+      })
+    } catch (err) {
+      // The rows and the cursor stay, so the button asks for the same page again.
+      if (read === reads.current) setMoreError(errText(err))
+    } finally {
+      if (read === reads.current) setLoadingMore(false)
+    }
+  }
+
+  // A change answers later than the click that made it, and the search or the rows can differ by then: what it
+  // reads again comes from here, not from the render of the click.
+  const latest = useRef({ load, list })
+  useLayoutEffect(() => { latest.current = { load, list } })
+
+  /** Read the shown rows again after a change on the server. */
+  const reload = () => {
+    const { load, list } = latest.current
+    return load(Math.max(PAGE, list?.members.length ?? 0))
+  }
+
+  const drop = (userId: string | undefined) => {
+    const { load, list } = latest.current
+    setList((l) => l && { ...l, members: l.members.filter((x) => x.user_id !== userId) })
+    // The last shown row went and more follow: show them.
+    if (list?.next && list.members.every((x) => x.user_id === userId)) void load()
+  }
 
   const customRoles = scopes.custom_roles ?? []
   const startEdit = (m: AccountOrgMember) => {
@@ -85,7 +162,7 @@ export function OrgMembersTab({ orgId, orgName, scopes, myUserId, onLeft, isOwne
       setEditing(null)
       setProofFor(null)
       setSuccess('Roles updated')
-      await load()
+      await reload()
     } catch (err) {
       if (proof !== undefined) setProofError(errText(err)); else setError(errText(err))
     } finally {
@@ -98,7 +175,7 @@ export function OrgMembersTab({ orgId, orgName, scopes, myUserId, onLeft, isOwne
     setError(''); setSuccess('')
     try {
       await accountOrgs.removeMember(orgId, m.user_id)
-      setMembers((list) => list.filter((x) => x.user_id !== m.user_id))
+      drop(m.user_id)
       setSuccess('Member removed')
     } catch (err) {
       setError(errText(err))
@@ -116,7 +193,7 @@ export function OrgMembersTab({ orgId, orgName, scopes, myUserId, onLeft, isOwne
     try {
       await orgsApi.leave(orgId)
       setSuccess('You left the organization')
-      setMembers((list) => list.filter((x) => x.user_id !== myUserId))
+      drop(myUserId)
       onLeft?.()
     } catch (err) {
       setError(errText(err))
@@ -135,7 +212,8 @@ export function OrgMembersTab({ orgId, orgName, scopes, myUserId, onLeft, isOwne
       setNewOwner(null)
       setEditing(null)
       setSuccess('Ownership transferred')
-      await load()
+      onOwnershipMoved?.()
+      await reload()
     } catch (err) {
       setTransferError(errText(err))
     } finally {
@@ -158,7 +236,7 @@ export function OrgMembersTab({ orgId, orgName, scopes, myUserId, onLeft, isOwne
       // An invitation the server does not show (an add by account id): it never says whether the account exists.
       else setSuccess('Invitation sent if the account can receive one. They join when they accept it.')
       setIdentifier(''); setAddRoles([])
-      await load()
+      await reload()
     } catch (err) {
       setError(errText(err))
     } finally {
@@ -210,77 +288,116 @@ export function OrgMembersTab({ orgId, orgName, scopes, myUserId, onLeft, isOwne
         </Card>
       </SoftSection>
 
-      {loading ? <ListSkeleton rows={3} /> : members.length === 0 ? (
+      {!list && loading ? <ListSkeleton rows={3} /> : list && !stale && !searchable && !list.q && members.length === 0 && !list.next ? (
         <EmptyState title="No members yet">People who join this organization appear here.</EmptyState>
       ) : (
         <SoftSection title="Members" footnote="The owner can't be removed or leave until ownership moves to another member. Roles decide what a member can manage here.">
-          <Tray>
-            <SoftList>
-              {members.map((m) => {
-                const isEditing = editing === m.user_id
-                const isSelf = m.user_id === myUserId
-                const contact = [m.email ?? m.email_masked, m.phone ?? m.phone_masked].filter(Boolean).join(' · ')
-                return (
-                  <div key={m.id}>
-                    <SoftListRow
-                      title={
-                        <span className="flex min-w-0 flex-wrap items-center gap-2">
-                          {m.name
-                            ? <span title={m.user_id}>{m.name}</span>
-                            : <span className="font-mono" title={m.user_id}>{shortId(m.user_id)}</span>}
-                          {isSelf && <TintTag tone="blue">You</TintTag>}
-                          {m.role === 'owner' && <RoleText role="owner" label="Owner" />}
-                          <StatusChip status={m.status} />
-                          {m.has_sso_identity && <TintTag>SSO</TintTag>}
-                        </span>
-                      }
-                      subtitle={
-                        <span className="flex flex-col gap-1.5">
-                          {contact && <span className="break-all font-mono">{contact}</span>}
-                          <span className="flex flex-wrap items-center gap-1.5">
-                            <RoleList roles={m.roles} custom={m.custom_roles ?? []} />
-                            <span>Joined {fmt.date(m.joined_at)}</span>
+          {(searchable || query) && (
+            <SearchField
+              label="Search members"
+              placeholder={auth.isAdmin ? 'Search by name, email or phone' : 'Search by name or email domain'}
+              value={query}
+              onChange={(v) => setQuery(v.slice(0, 100))}
+              className="sm:max-w-none"
+            />
+          )}
+          {/* Rows that answer another search are not shown as this one's when its read failed. */}
+          {!list || stale ? (
+            <div className="flex flex-col items-center gap-3">
+              <ErrorMessage error={loadError} />
+              <Button variant="outline" onClick={() => void load()}>Try again</Button>
+            </div>
+          ) : members.length === 0 ? (!list.next && (
+            <EmptyState
+              compact
+              title={list.q ? 'No members match' : 'No members yet'}
+              action={list.q ? <Button variant="outline" onClick={() => { setQuery(''); setSearch('') }}>Clear search</Button> : undefined}
+            >
+              {list.q ? 'Try a different name or email domain.' : 'People who join this organization appear here.'}
+            </EmptyState>
+          )) : (
+          <div aria-busy={loading} className={list.q !== search ? 'opacity-60' : undefined}>
+            <Tray>
+              <SoftList>
+                {members.map((m) => {
+                  const isEditing = editing === m.user_id
+                  const isSelf = m.user_id === myUserId
+                  const contact = [m.email ?? m.email_masked, m.phone ?? m.phone_masked].filter(Boolean).join(' · ')
+                  return (
+                    <div key={m.id}>
+                      <SoftListRow
+                        title={
+                          <span className="flex min-w-0 flex-wrap items-center gap-2">
+                            {m.name
+                              ? <span title={m.user_id}>{m.name}</span>
+                              : <span className="font-mono" title={m.user_id}>{shortId(m.user_id)}</span>}
+                            {isSelf && <TintTag tone="blue">You</TintTag>}
+                            {m.role === 'owner' && <RoleText role="owner" label="Owner" />}
+                            <StatusChip status={m.status} />
+                            {m.has_sso_identity && <TintTag>SSO</TintTag>}
                           </span>
-                        </span>
-                      }
-                      trailing={!isEditing ? (
-                        <RowActions
-                          label={m.name || shortId(m.user_id)}
-                          qualifySingle
-                          actions={[
-                            { label: 'Edit roles', allowed: true, onSelect: () => startEdit(m) },
-                            // The owner can neither leave nor be removed (the footnote says so).
-                            { label: 'Leave', allowed: isSelf && m.role !== 'owner', destructive: true, onSelect: leave },
-                            { label: 'Remove member', allowed: !isSelf && m.role !== 'owner', destructive: true, onSelect: () => remove(m) },
-                          ]}
-                        />
-                      ) : <span />}
-                    />
-                    {isEditing && (
-                      <div className="flex flex-col gap-3 pb-3">
-                        <RolePicker
-                          roles={scopes.roles}
-                          value={draft}
-                          onChange={setDraft}
-                          disabled={saving}
-                          customRoles={customRoles}
-                          customValue={draftCustom}
-                          onCustomChange={setDraftCustom}
-                        />
-                        <div className="flex items-center gap-2">
-                          <Button onClick={() => save(m)} disabled={saving} loading={saving}>Save roles</Button>
-                          <Button variant="ghost" onClick={() => setEditing(null)}>Cancel</Button>
-                          {canTransfer && m.role !== 'owner' && m.status === 'active' && (
-                            <Button variant="outline" onClick={() => makeOwner(m)} className="ms-auto"><Crown /> Make owner</Button>
-                          )}
+                        }
+                        subtitle={
+                          <span className="flex flex-col gap-1.5">
+                            {contact && <span className="break-all font-mono">{contact}</span>}
+                            <span className="flex flex-wrap items-center gap-1.5">
+                              <RoleList roles={m.roles} custom={m.custom_roles ?? []} />
+                              <span>Joined {fmt.date(m.joined_at)}</span>
+                            </span>
+                          </span>
+                        }
+                        trailing={!isEditing ? (
+                          <RowActions
+                            label={m.name || shortId(m.user_id)}
+                            qualifySingle
+                            actions={[
+                              { label: 'Edit roles', allowed: true, onSelect: () => startEdit(m) },
+                              // The owner can neither leave nor be removed (the footnote says so).
+                              { label: 'Leave', allowed: isSelf && m.role !== 'owner', destructive: true, onSelect: leave },
+                              { label: 'Remove member', allowed: !isSelf && m.role !== 'owner', destructive: true, onSelect: () => remove(m) },
+                            ]}
+                          />
+                        ) : <span />}
+                      />
+                      {isEditing && (
+                        <div className="flex flex-col gap-3 pb-3">
+                          <RolePicker
+                            roles={scopes.roles}
+                            value={draft}
+                            onChange={setDraft}
+                            disabled={saving}
+                            customRoles={customRoles}
+                            customValue={draftCustom}
+                            onCustomChange={setDraftCustom}
+                          />
+                          <div className="flex items-center gap-2">
+                            <Button onClick={() => save(m)} disabled={saving} loading={saving}>Save roles</Button>
+                            <Button variant="ghost" onClick={() => setEditing(null)}>Cancel</Button>
+                            {canTransfer && m.role !== 'owner' && m.status === 'active' && (
+                              <Button variant="outline" onClick={() => makeOwner(m)} className="ms-auto"><Crown /> Make owner</Button>
+                            )}
+                          </div>
                         </div>
-                      </div>
-                    )}
-                  </div>
-                )
-              })}
-            </SoftList>
-          </Tray>
+                      )}
+                    </div>
+                  )
+                })}
+              </SoftList>
+            </Tray>
+          </div>
+          )}
+          {list && !stale && loadError && (
+            <div className="flex flex-col items-center gap-3">
+              <ErrorMessage error={loadError} />
+              <Button variant="outline" onClick={() => void reload()}>Try again</Button>
+            </div>
+          )}
+          {list && !stale && list.next && (
+            <div className="flex flex-col items-center gap-3">
+              <ErrorMessage error={moreError} />
+              <Button variant="outline" onClick={() => void loadMore()} disabled={loading || loadingMore} loading={loadingMore}>Load more</Button>
+            </div>
+          )}
         </SoftSection>
       )}
       {dialog}
@@ -291,8 +408,8 @@ export function OrgMembersTab({ orgId, orgName, scopes, myUserId, onLeft, isOwne
         danger={false}
         stepUp="console_org_role_change"
         pending={saving}
-        error={isOwner ? proofError : 'Only an owner of the organization can give or take away a role with these permissions.'}
-        confirmDisabled={!isOwner}
+        error={owner ? proofError : 'Only an owner of the organization can give or take away a role with these permissions.'}
+        confirmDisabled={!owner}
         onConfirm={(proof) => { if (proofFor) void save(proofFor, proof) }}
         onCancel={() => setProofFor(null)}
       >

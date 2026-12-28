@@ -59,6 +59,10 @@ pub struct PublicRateLimiter {
     scim_token: AdminRateLimiter,
     /// SCIM requests of one directory, across its tokens: 1,200 a minute, keyed by directory id
     scim_directory: AdminRateLimiter,
+    /// the discovery documents and the JWKS ([`is_published_document`]): every verifier asks
+    /// again each minute, and those that start together all ask at once, so they neither wait on
+    /// nor spend `general`
+    published: AdminRateLimiter,
     /// general public: everything else in public routes
     general: AdminRateLimiter,
     /// bad credentials of an organization's machine app at `/token`, keyed by client id and
@@ -88,6 +92,7 @@ impl PublicRateLimiter {
             sso_test_ip: AdminRateLimiter::named("sso_test_ip", 30, 3600),
             scim_token: AdminRateLimiter::named("scim_token", 600, 60),
             scim_directory: AdminRateLimiter::named("scim_directory", 1200, 60),
+            published: AdminRateLimiter::named("published", 1200, 60),
             general: AdminRateLimiter::named("general", 60, 60),
             m2m_fail: FailureCounter::new("m2m_fail", 10, 15 * 60),
         }
@@ -95,7 +100,9 @@ impl PublicRateLimiter {
 
     /// The tier a public path belongs to.
     fn tier(&self, path: &str) -> &AdminRateLimiter {
-        if is_sso_path(path) {
+        if is_published_document(path) {
+            &self.published
+        } else if is_sso_path(path) {
             &self.sso
         } else if path.contains("/phone/otp/request")
             || path.ends_with("/otp/send")
@@ -176,11 +183,22 @@ impl PublicRateLimiter {
         self.otp.cleanup().await;
         self.lookup.cleanup().await;
         self.token.cleanup().await;
+        self.published.cleanup().await;
         self.general.cleanup().await;
         self.scim_token.cleanup().await;
         self.scim_directory.cleanup().await;
         self.m2m_fail.cleanup().await;
     }
+}
+
+/// The three public documents a token verifier reads, by exact path.
+fn is_published_document(path: &str) -> bool {
+    matches!(
+        path,
+        "/.well-known/openid-configuration"
+            | "/.well-known/oauth-authorization-server"
+            | "/.well-known/jwks.json"
+    )
 }
 
 /// The six public SSO routes of the `sso` tier (the SAML logout endpoint with them). Matched by segments, so a slug that contains
@@ -603,6 +621,17 @@ mod tests {
         assert_eq!(l.tier("/register/email/start").name, "auth");
         assert_eq!(l.tier("/token").name, "token");
         assert_eq!(l.tier("/oauth/revoke").name, "general");
+        for path in [
+            "/.well-known/openid-configuration",
+            "/.well-known/oauth-authorization-server",
+            "/.well-known/jwks.json",
+        ] {
+            assert_eq!(l.tier(path).name, "published", "{path}");
+        }
+        // Exact paths only: nothing else slips into the wider budget.
+        for path in ["/openapi.json", "/sign-in-experience", "/.well-known/other"] {
+            assert_eq!(l.tier(path).name, "general", "{path}");
+        }
     }
 
     #[test]

@@ -513,3 +513,31 @@ async fn jwks_and_discovery_are_cacheable_for_a_minute_and_other_routes_are_not(
     );
     assert_eq!(header_of(&res, "pragma"), Some("no-cache"));
 }
+
+/// The published documents have their own budget: verifiers that start together are not refused
+/// after 60, other public routes spending theirs does not touch them, and they still have a limit.
+#[tokio::test]
+async fn published_documents_have_their_own_wider_limit() {
+    let app = app_for(test_state().await).await;
+    let mut refused = None;
+    for _ in 0..61 {
+        refused = Some(request(&app, Method::GET, "/password/policy").await);
+    }
+    assert_eq!(
+        refused.map(|r| r.status),
+        Some(StatusCode::TOO_MANY_REQUESTS),
+        "`general` is spent"
+    );
+    let uri = "/.well-known/openid-configuration";
+    for n in 1..=1200 {
+        let res = request(&app, Method::GET, uri).await;
+        assert_eq!(res.status, StatusCode::OK, "request {n}");
+    }
+    // One budget for the three documents, and a refusal is never cacheable.
+    let res = request(&app, Method::GET, "/.well-known/jwks.json").await;
+    assert_eq!(res.status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(
+        header_of(&res, "cache-control"),
+        Some("no-store, no-cache, must-revalidate, private")
+    );
+}

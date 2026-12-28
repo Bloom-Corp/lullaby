@@ -86,8 +86,8 @@ Then it starts nginx and runs each scenario through it.
 
 Lullaby limits public routes per client address, in fixed one-minute windows, and the limits have no switch
 ([Rate limiting](../operations/rate-limiting.mdx)): 30 requests a minute on `/token` and `/token/introspect`, 10 on
-`/login`, 60 on discovery and the key set. `oha` sends every request from one address, so without help it would measure
-the rate limiter and read 429s. The nginx in front gives each request a random IPv6 address in `X-Real-IP`, which
+`/login`, 1,200 on discovery and the key set together. `oha` sends every request from one address, so without help it
+would measure the rate limiter and read 429s. The nginx in front gives each request a random IPv6 address in `X-Real-IP`, which
 Lullaby trusts from a loopback caller, so every request has a bucket of its own. For `/login` it also replaces the body
 with one of the 10,000 seeded people, picked at random.
 

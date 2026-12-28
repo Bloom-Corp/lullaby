@@ -183,7 +183,9 @@ Webhooks headers) are planned to go through one before 1.0 (`ROADMAP.md`).
 - `/.well-known/openid-configuration` and `/.well-known/oauth-authorization-server` answer
   `Cache-Control: public, max-age=60`, as the JWKS does, where they answered `no-store`. A verifier that honours it
   fetches them once a minute instead of once per token it checks. After a change of issuer, allow a minute.
-
+- The two discovery documents and `/.well-known/jwks.json` have their own rate limit, `published`: 1,200 a minute per
+  address. They shared the 60 a minute of `general`, which verifiers starting together could spend, so that keys and
+  every other public route answered `429`.
 - Website: the landing page's top navigation has a Docs mega menu (one column per docs group), a search button with
   the Cmd K hint that opens the docs search, and a menu sheet under 640px. Escape closes each and returns focus.
 - The website's footer ends in a giant "Lullaby" in the title face, cream on ink, whose letters rise into place once

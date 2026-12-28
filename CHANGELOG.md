@@ -180,6 +180,7 @@ Webhooks headers) are planned to go through one before 1.0 (`ROADMAP.md`).
 
 ### Changed
 
+- `GET /organizations` is ordered by when the seat was taken, then by name. It had no fixed order.
 - Website: the landing page's top navigation has a Docs mega menu (one column per docs group), a search button with
   the Cmd K hint that opens the docs search, and a menu sheet under 640px. Escape closes each and returns focus.
 - The website's footer ends in a giant "Lullaby" in the title face, cream on ink, whose letters rise into place once
@@ -312,6 +313,11 @@ Webhooks headers) are planned to go through one before 1.0 (`ROADMAP.md`).
 
 ### Fixed
 
+- Account > Organizations loads with one request for the list. It used to ask for every organization's full member list,
+  scopes and tree to find the caller's own role: 14.9 MB for any member of a 50,000 member organization, and from about
+  200 organizations the account's rate limit, after which rows read "Inactive". `GET /organizations` now reads all of them
+  in a fixed number of statements, and the page draws 100 rows at a time with "Show more", the organization you are
+  acting in first.
 - A person in hundreds or thousands of organizations no longer makes token refresh, sign-in, organization switching
   and organization routes slow. Scope names were read for every seat the person holds, and once PostgreSQL moved the
   prepared statement to its generic plan the work could grow with the square of that number. Only the organizations in the
@@ -391,6 +397,8 @@ Webhooks headers) are planned to go through one before 1.0 (`ROADMAP.md`).
 
 ### Added
 
+- `GET /organizations` items carry the caller's own `my_status`, `my_roles` and `my_scopes`; they are absent for a
+  seat that may not read the organization's members (suspended or invited).
 - The console's Branding uploads (logo, logo on dark, icon, background image, font) take a dropped file. A file carried
   over a row pulls it a few pixels toward the pointer; dropping it settles the row, and an image previews at once, its
   grains coming up in about a third of a second. A dropped file the button would not offer is refused with a message. The

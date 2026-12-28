@@ -13,6 +13,15 @@ default for a child) or `team`. The kind is a label for how you structure tenant
 changes what a role grants. Organizations nest (`parent_id`), and scopes are inherited downwards:
 what a role grants on an organization it grants on every department and team below it.
 
+## Your organizations
+
+`GET /organizations` lists the organizations the signed-in person holds a seat in, without the archived ones (a session
+signed in through one organization's identity provider sees only that one). Each item also carries the caller's own
+seat: `my_status`, `my_roles` (template role names) and `my_scopes` (what the caller holds there, parent organizations
+included). The three are absent when the caller may not read the organization's members, which is when the seat is
+`suspended` or `invited` and the caller is not a platform administrator. The account center's Organizations page is
+drawn from this one list, 100 rows at a time, with the organization the account is acting in first.
+
 ## The role template
 
 All organizations share one role template (`roles.org_type = 'organization'`), whatever their

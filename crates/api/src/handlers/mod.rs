@@ -222,6 +222,8 @@ mod factor_enrol_tests;
 #[cfg(test)]
 mod merge_tests;
 #[cfg(test)]
+mod my_organizations_tests;
+#[cfg(test)]
 mod org_archive_tests;
 #[cfg(test)]
 mod org_break_glass_tests;

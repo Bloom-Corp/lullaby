@@ -59,7 +59,7 @@ const CUSTOM_HOLDER_READERS: &[(&str, &str)] = &[
     ("storage/src/erasure.rs", "write (erasure list)"),
     // put_seat: write (Q-R6: removes the member's administrative custom roles).
     ("storage/src/directory.rs", "write"),
-    // member_role_scopes_sql (union), privileged_account_sql (union), MEMBER_SELECT (display),
+    // seat_scopes_sql (union), privileged_account_sql (union), MEMBER_SELECT (display),
     // write_member_roles and the invitation accept (write).
     ("storage/src/organizations.rs", "union, display, write"),
 ];

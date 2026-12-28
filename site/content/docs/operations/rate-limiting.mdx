@@ -7,6 +7,10 @@ Public routes are limited per client address in fixed windows. Counts live in th
 so they hold across restarts and replicas; if the cache is unreachable each tier falls back to an in-process counter.
 Production refuses to start without a cache URL.
 
+At start the server waits at most two seconds for the cache before it listens. A cache that answers is connected before
+the first request; one that refuses the connection or stays silent does not hold the start, and the server runs as
+below while it keeps trying, at most about a second apart, so it uses the cache soon after the cache is back.
+
 A cache command waits at most one second. When one times out or the connection drops, Lullaby drops that connection:
 every cache call then fails at once, so each feature takes its no-cache path without waiting, and one background task
 reconnects and checks `PING` until the cache answers again. A connection that was closed rather than silent (an idle

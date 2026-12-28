@@ -312,6 +312,11 @@ Webhooks headers) are planned to go through one before 1.0 (`ROADMAP.md`).
 
 ### Fixed
 
+- Delivering organization webhooks no longer reads the delivery history. After a burst of events (a directory sync, a
+  bulk import) on top of a large history, one claim could take from tens of seconds to many minutes, and no webhook, the
+  platform's included, was delivered meanwhile. Recording a result is now a primary-key update; before, it could read
+  every waiting delivery. Migration `010` adds two partial indexes on `webhook_deliveries`; writes to that table wait
+  while they are built (see [Upgrading](site/content/docs/getting-started/upgrading.mdx)).
 - `lettre` 0.11.26, the email sender. It fixes RUSTSEC-2026-0669 (line breaks in SMTP command arguments allowed
   SMTP command injection), RUSTSEC-2026-0668 (CR and LF in custom header names), RUSTSEC-2026-0666 (quadratic line-ending
   conversion, a denial of service), RUSTSEC-2026-0665 (`FileTransport` path traversal; Lullaby doesn't use it) and

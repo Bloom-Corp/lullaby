@@ -1027,6 +1027,12 @@ impl WebhookStore {
     /// LOCKED`, so two workers never take the same webhook), the second looks for the in-flight
     /// delivery and takes the lease with a snapshot that is newer than the lock: a worker that
     /// got the lock after another's commit sees that worker's lease.
+    ///
+    /// Each webhook costs a few index entries, whatever its history and backlog: the oldest due
+    /// row and the in-flight check each have a partial index (migration 010). The index of
+    /// waiting rows is used only by a statement that says `next_attempt_at > '-infinity'`, true
+    /// of every time. That keeps the platform statements off it: with statistics that say
+    /// nothing is waiting, they would fetch and sort a webhook's whole backlog through it.
     async fn claim_organization_deliveries(
         &self,
         room: i64,
@@ -1040,9 +1046,11 @@ impl WebhookStore {
                  WHERE w.organization_id IS NOT NULL AND w.enabled AND w.suspended_at IS NULL \
                    AND o.status = 'active' AND ($2::uuid IS NULL OR w.id = $2) \
                    AND EXISTS (SELECT 1 FROM webhook_deliveries d WHERE d.webhook_id = w.id \
-                                AND d.status = 'pending' AND d.next_attempt_at <= NOW()) \
+                                AND d.status = 'pending' AND d.next_attempt_at <= NOW() \
+                                AND d.next_attempt_at > '-infinity') \
                  ORDER BY (SELECT min(d.next_attempt_at) FROM webhook_deliveries d \
-                            WHERE d.webhook_id = w.id AND d.status = 'pending'), w.id \
+                            WHERE d.webhook_id = w.id AND d.status = 'pending' \
+                              AND d.next_attempt_at > '-infinity'), w.id \
                  LIMIT $1 FOR UPDATE OF w SKIP LOCKED",
         )
         .bind(room)
@@ -1056,12 +1064,14 @@ impl WebhookStore {
         }
         let rows = sqlx::query_as::<_, ClaimRow>(
             "WITH due AS ( \
-                 SELECT DISTINCT ON (d.webhook_id) d.id FROM webhook_deliveries d \
-                 WHERE d.webhook_id = ANY($1) AND d.status = 'pending' \
-                   AND d.next_attempt_at <= NOW() \
-                   AND NOT EXISTS (SELECT 1 FROM webhook_deliveries x \
-                                    WHERE x.webhook_id = d.webhook_id AND x.leased_until > NOW()) \
-                 ORDER BY d.webhook_id, d.next_attempt_at, d.id) \
+                 SELECT oldest.id FROM unnest($1::uuid[]) AS hook(id) \
+                 CROSS JOIN LATERAL ( \
+                     SELECT d.id FROM webhook_deliveries d \
+                      WHERE d.webhook_id = hook.id AND d.status = 'pending' \
+                        AND d.next_attempt_at <= NOW() AND d.next_attempt_at > '-infinity' \
+                      ORDER BY d.next_attempt_at, d.id LIMIT 1) oldest \
+                 WHERE NOT EXISTS (SELECT 1 FROM webhook_deliveries x \
+                                    WHERE x.webhook_id = hook.id AND x.leased_until > NOW())) \
              UPDATE webhook_deliveries d \
                 SET next_attempt_at = NOW() + make_interval(secs => $2), \
                     leased_until = NOW() + make_interval(secs => $2) \
@@ -1132,7 +1142,7 @@ impl WebhookStore {
                 "UPDATE webhook_deliveries SET status = 'failed', \
                      last_error = 'organization_inactive', last_attempt_at = NOW(), \
                      next_attempt_at = NULL, leased_until = NULL \
-                     WHERE id = $1 AND status = 'pending'",
+                     WHERE id = $1 AND status NOT IN ('delivered', 'failed')",
             )
             .bind(delivery_id)
             .execute(&mut *tx)
@@ -1144,7 +1154,8 @@ impl WebhookStore {
         let row = sqlx::query_as::<_, ClaimRow>(
             "WITH due AS ( \
                  SELECT d.id FROM webhook_deliveries d \
-                 WHERE d.id = $1 AND d.status = 'pending' AND d.next_attempt_at <= NOW() \
+                 WHERE d.id = $1 AND d.status NOT IN ('delivered', 'failed') \
+                   AND d.next_attempt_at <= NOW() \
                    AND ($3::uuid IS NULL OR NOT EXISTS ( \
                         SELECT 1 FROM webhook_deliveries x \
                          WHERE x.webhook_id = d.webhook_id AND x.leased_until > NOW())) \
@@ -1174,6 +1185,12 @@ impl WebhookStore {
     /// one is scheduled by `lullaby_common::webhook::retry_delay_jittered` (1m, 5m, 30m, 2h,
     /// 6h, 24h, each +-20%), otherwise the delivery is `failed` for good. The update only
     /// applies to a `pending` row still at the attempt count the claim saw.
+    ///
+    /// Statements that name one delivery say "pending" as `status NOT IN ('delivered',
+    /// 'failed')` (the same rows, by the check constraint), here and in
+    /// [`WebhookStore::claim_one`]. `status = 'pending'` matches the predicate of the partial
+    /// indexes on waiting rows, and statistics that say nothing is waiting then make the planner
+    /// read the whole backlog through one of them instead of the primary key.
     pub async fn record_attempt(
         &self,
         claim: &ClaimedDelivery,
@@ -1191,7 +1208,7 @@ impl WebhookStore {
                          status_code = $4, response_body = $5, last_error = NULL, \
                          last_attempt_at = NOW(), delivered_at = NOW(), next_attempt_at = NULL, \
                          leased_until = NULL \
-                         WHERE id = $1 AND status = 'pending' AND attempts = $2",
+                         WHERE id = $1 AND status NOT IN ('delivered', 'failed') AND attempts = $2",
                 )
                 .bind(claim.id)
                 .bind(claim.attempts)
@@ -1236,7 +1253,7 @@ impl WebhookStore {
             "UPDATE webhook_deliveries SET status = $3, attempts = $4, status_code = $5, \
                  response_body = $6, last_error = $7, last_attempt_at = NOW(), \
                  next_attempt_at = $8, leased_until = NULL \
-                 WHERE id = $1 AND status = 'pending' AND attempts = $2",
+                 WHERE id = $1 AND status NOT IN ('delivered', 'failed') AND attempts = $2",
         )
         .bind(claim.id)
         .bind(claim.attempts)

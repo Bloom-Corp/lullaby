@@ -19,7 +19,7 @@ use axum::extract::{Extension, Path, Query, State};
 use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use lullaby_common::audit::key as audit_key;
-use lullaby_storage::scim::{GroupQuery, GroupWriteError, ScimGroup};
+use lullaby_storage::scim::{GroupMemberRef, GroupQuery, GroupWriteError, ScimGroup};
 use scim_v2::filter::PatchPath;
 use scim_v2::models::errors::ScimType;
 use serde_json::{json, Value};
@@ -191,13 +191,17 @@ async fn members_of(
         .members_of_groups(ctx.directory_id, group_ids)
         .await
         .map_err(internal)?;
+    Ok(by_group(rows))
+}
+
+fn by_group(rows: Vec<GroupMemberRef>) -> HashMap<Uuid, Vec<(Uuid, String)>> {
     let mut out: HashMap<Uuid, Vec<(Uuid, String)>> = HashMap::new();
     for r in rows {
         out.entry(r.group_id)
             .or_default()
             .push((r.scim_user_id, r.label));
     }
-    Ok(out)
+    out
 }
 
 fn wants_members(select: &Selection) -> bool {
@@ -448,13 +452,18 @@ where
         Ok(None) => return ScimError::not_found("No such group.").into_response(),
         Err(e) => return internal(e),
     };
-    let existing: Vec<Uuid> = match scim.member_ids(ctx.directory_id, id).await {
+    // On this transaction, like every read here: the requests waiting for the group's lock each
+    // hold a connection, so asking the pool for another one would stall them all.
+    let existing: Vec<Uuid> = match scim.member_ids_in(&mut tx, ctx.directory_id, id).await {
         Ok(ids) => ids,
         Err(e) => return internal(e),
     };
-    let live = match members_of(state, ctx, &[id]).await {
-        Ok(mut m) => m.remove(&id).unwrap_or_default(),
-        Err(r) => return r,
+    let live = match scim
+        .members_of_groups_in(&mut tx, ctx.directory_id, &[id])
+        .await
+    {
+        Ok(rows) => by_group(rows).remove(&id).unwrap_or_default(),
+        Err(e) => return internal(e),
     };
     let parsed = match build(&current, &live) {
         Ok(p) => p,

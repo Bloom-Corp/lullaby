@@ -403,10 +403,24 @@ impl UserStore {
 
     /// The organization that manages the account, if one does.
     pub async fn managed_by_org(&self, user_id: Uuid) -> Result<Option<Uuid>> {
+        let mut conn =
+            self.pool.acquire().await.map_err(|e| {
+                Error::Storage(format!("Failed to read managing organization: {}", e))
+            })?;
+        self.managed_by_org_in(&mut conn, user_id).await
+    }
+
+    /// [`Self::managed_by_org`] on the caller's connection: a request that holds a
+    /// transaction reads through it, never through a second one from the pool.
+    pub async fn managed_by_org_in(
+        &self,
+        conn: &mut PgConnection,
+        user_id: Uuid,
+    ) -> Result<Option<Uuid>> {
         let managed: Option<Option<Uuid>> =
             sqlx::query_scalar("SELECT managed_by_org_id FROM users WHERE id = $1")
                 .bind(user_id)
-                .fetch_optional(&self.pool)
+                .fetch_optional(&mut *conn)
                 .await
                 .map_err(|e| {
                     Error::Storage(format!("Failed to read managing organization: {}", e))

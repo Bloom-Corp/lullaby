@@ -190,6 +190,9 @@ An app acts on the hook: `directory_seat_suspended` should cut the person's acce
   in a body is at most 256 KB: `400 invalidValue`. The cap is on what the request supplies, not on what is stored: a group
   with more than 10,000 stored members still takes a `PATCH`.
 - Request body: 2 MB (axum's default body limit; the SCIM routes set none of their own).
+- Parallel writes to one group or one person apply one after another. A write uses one database connection from start to
+  commit; while it waits for the one before it, it keeps that connection. Many writes queued on a very large group can
+  therefore use much of the pool (`DATABASE_MAX_CONNECTIONS`, 20 by default) until they finish.
 
 ## Security
 

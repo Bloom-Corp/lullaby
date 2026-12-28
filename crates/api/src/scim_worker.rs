@@ -218,6 +218,7 @@ async fn recompute(state: &AppState, row: &QueueRow) -> Result<(), String> {
         }
         let outcome = matching::decide(
             state,
+            &mut tx,
             org_id,
             DirectoryState::Authoritative,
             person.work_email.as_deref(),

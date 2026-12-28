@@ -28,6 +28,8 @@ mod groups_tests;
 #[cfg(test)]
 mod middleware_tests;
 #[cfg(test)]
+mod pool_tests;
+#[cfg(test)]
 mod spike_tests;
 #[cfg(test)]
 mod users_patch_tests;

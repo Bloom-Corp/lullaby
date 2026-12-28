@@ -194,6 +194,21 @@ impl CredentialStore {
     /// One row per account, with where it was found and whether any source is verified;
     /// deleted accounts are left out. Ordered by user id.
     pub async fn find_accounts_by_email(&self, normalized: &str) -> Result<Vec<AccountMatch>> {
+        let mut conn = self
+            .pool
+            .acquire()
+            .await
+            .map_err(|e| Error::Storage(format!("find accounts by email: {e}")))?;
+        self.find_accounts_by_email_in(&mut conn, normalized).await
+    }
+
+    /// [`Self::find_accounts_by_email`] on the caller's connection: a request that holds a
+    /// transaction reads through it, never through a second one from the pool.
+    pub async fn find_accounts_by_email_in(
+        &self,
+        conn: &mut PgConnection,
+        normalized: &str,
+    ) -> Result<Vec<AccountMatch>> {
         let rows: Vec<(Uuid, String, bool, bool, bool)> = sqlx::query_as(
             "SELECT a.user_id, u.status, bool_or(a.verified) AS verified, \
                     bool_or(a.src = 'credential') AS via_credential, \
@@ -210,7 +225,7 @@ impl CredentialStore {
              ORDER BY a.user_id",
         )
         .bind(normalized)
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *conn)
         .await
         .map_err(|e| Error::Storage(format!("find accounts by email: {e}")))?;
         Ok(rows

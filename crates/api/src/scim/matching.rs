@@ -60,9 +60,13 @@ fn storage_failure(e: impl std::fmt::Display) -> ScimError {
     ScimError::internal()
 }
 
-/// Match a work address against the accounts of `org_id`'s world.
+/// Match a work address against the accounts of `org_id`'s world. Every read goes through `conn`,
+/// the caller's transaction: it holds the address lock or a person's row, and asking the pool for
+/// a second connection there stalls the service once the requests waiting for that lock hold them
+/// all.
 pub async fn decide(
     state: &AppState,
+    conn: &mut lullaby_storage::PgConnection,
     org_id: Uuid,
     directory: DirectoryState,
     work_email: Option<&str>,
@@ -80,7 +84,7 @@ pub async fn decide(
     let approved = state
         .storage
         .organizations()
-        .approved_domains(org_id)
+        .approved_domains_in(conn, org_id)
         .await
         .map_err(storage_failure)?;
     if !approved.contains(&domain) {
@@ -89,7 +93,7 @@ pub async fn decide(
     let accounts = state
         .storage
         .credentials()
-        .find_accounts_by_email(email)
+        .find_accounts_by_email_in(conn, email)
         .await
         .map_err(storage_failure)?;
     match accounts.as_slice() {
@@ -101,7 +105,7 @@ pub async fn decide(
             let managed_here = state
                 .storage
                 .users()
-                .managed_by_org(account.user_id)
+                .managed_by_org_in(conn, account.user_id)
                 .await
                 .map_err(storage_failure)?
                 == Some(org_id);
@@ -109,7 +113,7 @@ pub async fn decide(
                 let linked = state
                     .storage
                     .sso_links()
-                    .has_link_in_org(org_id, account.user_id)
+                    .has_link_in_org_in(conn, org_id, account.user_id)
                     .await
                     .map_err(storage_failure)?;
                 return Ok(Outcome::Owned {
@@ -126,7 +130,7 @@ pub async fn decide(
             let linked_here = state
                 .storage
                 .sso_links()
-                .has_link_in_org(org_id, account.user_id)
+                .has_link_in_org_in(conn, org_id, account.user_id)
                 .await
                 .map_err(storage_failure)?;
             Ok(if linked_here {

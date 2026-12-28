@@ -312,6 +312,10 @@ Webhooks headers) are planned to go through one before 1.0 (`ROADMAP.md`).
 
 ### Fixed
 
+- SCIM writes (`/Users` and `/Groups`) no longer take a second database connection while their transaction holds a lock.
+  An identity provider sending changes for one group, one person or one address in parallel (more than the connection
+  pool holds, 20 by default) stalled the whole server: those requests failed with `500` and `408`, and sign-in and
+  token requests waited seconds for a connection. They now apply one after another.
 - `lettre` 0.11.26, the email sender. It fixes RUSTSEC-2026-0669 (line breaks in SMTP command arguments allowed
   SMTP command injection), RUSTSEC-2026-0668 (CR and LF in custom header names), RUSTSEC-2026-0666 (quadratic line-ending
   conversion, a denial of service), RUSTSEC-2026-0665 (`FileTransport` path traversal; Lullaby doesn't use it) and

@@ -161,6 +161,19 @@ their own shapes. Code that matched the old bodies needs changing:
 - The hosted pages run from flow definitions and read the new codes; custom CSS keeps working, and can now scope a part
   to one page with `[data-lx-page="<id>"]`.
 
+**Webhook indexes (migration `010`).** The first boot builds two partial indexes on `webhook_deliveries`. Reads go on,
+but writes to that table, and so the audit events that queue a delivery, wait until both are built: well under a second
+for each million rows on a laptop. If your table holds tens of millions of rows or your disk is slow, create them
+yourself before you upgrade, without blocking writes; the migration then finds them and does nothing:
+
+```sql
+CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_webhook_deliveries_hook_pending
+    ON webhook_deliveries (webhook_id, next_attempt_at, id)
+    WHERE status = 'pending' AND next_attempt_at > '-infinity';
+CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_webhook_deliveries_leased
+    ON webhook_deliveries (webhook_id) WHERE leased_until IS NOT NULL;
+```
+
 **Before you deploy.** Search your apps and gateways for the old codes and bodies above, update the readers, and test a
 locked-out account, a wrong code and an unauthenticated request against a staging deployment.
 

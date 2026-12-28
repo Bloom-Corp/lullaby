@@ -1789,20 +1789,42 @@ const REVALIDATE_CACHE_CONTROL: &str = "public, no-cache";
 
 /// Marks a response that is a file of the static directory, for [`no_cors_on_static_files`].
 #[derive(Clone, Copy)]
-struct StaticFile;
+struct StaticFile {
+    /// The file answers with the encoding the request accepts ([`has_compressed_siblings`]).
+    negotiated: bool,
+}
 
 /// Marks the app's page where it is served as the fallback of the static directory.
 #[derive(Clone, Copy)]
 struct AppPage;
 
+/// True for the files the web build writes `.br` and `.gz` siblings for (web/scripts/precompress.mjs): the scripts,
+/// styles and SVGs of `/assets/`. Their names hold their content hash, so a sibling is never older than its file.
+/// Nothing else in the static directory is negotiated: a sibling left there could be stale, and fonts are compressed
+/// already.
+fn has_compressed_siblings(path: &str) -> bool {
+    path.starts_with("/assets/")
+        && [".js", ".css", ".svg"]
+            .iter()
+            .any(|ext| path.ends_with(ext))
+}
+
 /// Sets the caching of a file the static directory answered (200, 206 or 304). Without `public`,
 /// `security_headers` gives a response `no-store`, which is what an error and an HTML file keep.
-fn cache_static_file(mut resp: axum::response::Response, hashed: bool) -> axum::response::Response {
+fn cache_static_file(
+    mut resp: axum::response::Response,
+    hashed: bool,
+    negotiated: bool,
+) -> axum::response::Response {
+    // A refused range has no file in its body, so it names no encoding.
+    if resp.status() == axum::http::StatusCode::RANGE_NOT_SATISFIABLE {
+        resp.headers_mut().remove(header::CONTENT_ENCODING);
+    }
     let found = resp.status().is_success() || resp.status() == axum::http::StatusCode::NOT_MODIFIED;
     if !found || resp.extensions().get::<AppPage>().is_some() {
         return resp;
     }
-    resp.extensions_mut().insert(StaticFile);
+    resp.extensions_mut().insert(StaticFile { negotiated });
     let html = resp
         .headers()
         .get(header::CONTENT_TYPE)
@@ -1821,17 +1843,21 @@ fn cache_static_file(mut resp: axum::response::Response, hashed: bool) -> axum::
 
 /// Takes the CORS layer's headers off static files. The pages load them from their own origin, and `Vary: origin`
 /// makes WebKit download a cached font again. The allow headers go too: a shared cache must not hand the value it
-/// stored for one origin to another. Nothing else sets `Vary` on a file.
+/// stored for one origin to another. A file with compressed siblings varies on `Accept-Encoding` instead, whichever
+/// encoding this response has, so a shared cache does not hand brotli to a client that cannot read it.
 async fn no_cors_on_static_files(
     req: Request<Body>,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
     let mut resp = next.run(req).await;
-    if resp.extensions().get::<StaticFile>().is_some() {
+    if let Some(&StaticFile { negotiated }) = resp.extensions().get::<StaticFile>() {
         let headers = resp.headers_mut();
         headers.remove(header::VARY);
         headers.remove(header::ACCESS_CONTROL_ALLOW_ORIGIN);
         headers.remove(header::ACCESS_CONTROL_ALLOW_CREDENTIALS);
+        if negotiated {
+            headers.insert(header::VARY, HeaderValue::from_static("accept-encoding"));
+        }
     }
     resp
 }
@@ -1926,17 +1952,22 @@ pub async fn build_app(state: AppState, static_dir: &Path) -> Router {
             // they are never revalidated, and a missing one is a 404, not the app's page: after a deploy an old
             // page asks for files that are gone.
             let hashed = uri.path().starts_with("/assets/") || uri.path().starts_with("/fonts/");
-            let files = ServeDir::new(&dir).append_index_html_on_directories(false);
+            let negotiated = has_compressed_siblings(uri.path());
+            let mut files = ServeDir::new(&dir).append_index_html_on_directories(false);
+            if negotiated {
+                // A missing sibling, or a request that accepts neither, gets the file itself.
+                files = files.precompressed_br().precompressed_gzip();
+            }
             let result = if uri.path() == "/index.html" {
                 tower::ServiceExt::oneshot(page, req).await
             } else if hashed {
                 tower::ServiceExt::oneshot(files, req)
                     .await
-                    .map(|resp| cache_static_file(resp.map(Body::new), hashed))
+                    .map(|resp| cache_static_file(resp.map(Body::new), hashed, negotiated))
             } else {
                 tower::ServiceExt::oneshot(files.fallback(page), req)
                     .await
-                    .map(|resp| cache_static_file(resp.map(Body::new), hashed))
+                    .map(|resp| cache_static_file(resp.map(Body::new), hashed, negotiated))
             };
             match result {
                 Ok(resp) => resp,

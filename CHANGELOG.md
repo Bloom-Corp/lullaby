@@ -314,6 +314,10 @@ Webhooks headers) are planned to go through one before 1.0 (`ROADMAP.md`).
 
 ### Fixed
 
+- A first visit to a hosted page or the console no longer downloads the app uncompressed (about 1.4 MB for the sign-in
+  page, now about 370 kB). The web build writes Brotli and gzip copies of the scripts and styles, and the server sends
+  them to clients that accept them, with `Vary: Accept-Encoding`. Pages and API responses are not compressed. A static
+  directory built without the copies is served as before.
 - A repeat visit to a hosted page, the account pages or the console no longer downloads the whole app again.
   `/assets/*` is now cached for a year as immutable (the names hold a content hash), other static files revalidate, and
   HTML stays `no-store`. Static files no longer carry `Vary: origin`, which made Safari download the fonts again on

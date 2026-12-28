@@ -88,6 +88,19 @@ front of it should keep these headers.
 Keep only content-hashed files in `assets/` and `fonts/`: a file replaced under the same name stays in browsers for a
 year. Static files are not offered cross-origin (no `Access-Control-Allow-Origin`, whatever `[cors]` allows).
 
+### Compression
+
+`npm run build` in `web/` (and so the container image) writes a Brotli (`.br`) and a gzip (`.gz`) copy beside every
+script, stylesheet and SVG in `static/assets/`. The server sends the copy that the request's `Accept-Encoding` allows,
+with `Content-Encoding` and `Vary: Accept-Encoding`, and the file itself when there is no copy or the client accepts
+neither. Browsers ask for Brotli over HTTPS only, so plain HTTP gets gzip. A first visit to the sign-in page moves
+about a quarter of the bytes it would uncompressed.
+
+Nothing is compressed while a request is served, and nothing else is compressed by the server: not pages, not API
+responses, not the other static files. A proxy or CDN may compress those, subject to what it does about
+[BREACH](https://en.wikipedia.org/wiki/BREACH) for responses that hold secrets. If you change a file in `assets/`
+after the build, delete its `.br` and `.gz` copies or build again, or browsers keep getting the old content.
+
 ## Health and metrics
 
 - `GET /health`: `200` when the process answers (liveness).

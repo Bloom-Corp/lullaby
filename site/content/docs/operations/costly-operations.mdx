@@ -20,7 +20,7 @@ reviewer can check them.
 | Body size, larger routes | SAML response 776 KiB, SAML configuration 2 MiB + 16 KiB, brand assets 1 MiB, branding 1 MiB, SCIM 512 KiB, `/internal/*` 256 KiB | `request_limits.rs` |
 | Time to the response head | 30 s, `server.request_timeout_secs`; answered `408 request_timeout` | `request_limits.rs` |
 | Database connections | 20, waiting at most 5 s for one | `[database]` in `crates/common/src/config.rs` |
-| Cache calls | 3 s to connect, 3 s per response | `crates/storage/src/cache.rs` |
+| Cache calls | 3 s to connect, 1 s per response. After a lost connection calls fail at once until it is back; after a closed one they first wait up to 500 ms ([Rate limiting](./rate-limiting.mdx)) | `crates/storage/src/cache.rs` |
 
 A body over its limit is refused with `413 payload_too_large` before the handler runs. The timeout covers a slow upload
 too; a streamed response body is not cut once its head is sent. Details and the error bodies:

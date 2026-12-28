@@ -7,6 +7,15 @@ Public routes are limited per client address in fixed windows. Counts live in th
 so they hold across restarts and replicas; if the cache is unreachable each tier falls back to an in-process counter.
 Production refuses to start without a cache URL.
 
+A cache command waits at most one second. When one times out or the connection drops, Lullaby drops that connection:
+every cache call then fails at once, so each feature takes its no-cache path without waiting, and one background task
+reconnects and checks `PING` until the cache answers again. A connection that was closed rather than silent (an idle
+`timeout`, a load balancer, a failover, `CLIENT KILL`) is different: cache calls first wait up to 500 ms, counted from
+the loss, for the first reconnect attempt, so a healthy cache refuses only the call that found the closed connection.
+While it is down, `GET /health/detailed` reports the cache
+as `unavailable` and `lullaby_cache_available` is `0`. A cache that answers within a second is used as usual, however
+slow; one that stays slower counts as unreachable. A write that timed out may still have reached the cache.
+
 ## Tiers
 
 | Tier | Routes | Limit per address |

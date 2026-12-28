@@ -103,4 +103,4 @@ redis = { version = "0.27", features = ["tokio-comp", "connection-manager"] }
 woothee = "0.13"
 
 # GeoIP
-maxminddb = "0.27"
+maxminddb = "0.34"

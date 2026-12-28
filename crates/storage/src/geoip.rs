@@ -113,7 +113,7 @@ impl GeoIpResolver {
             return None;
         }
 
-        // maxminddb 0.27: lookup returns a handle; decode yields None when the
+        // maxminddb: lookup returns a handle; decode yields None when the
         // address has no record.
         let record: GeoLite2City = reader.lookup(ip).ok()?.decode().ok()??;
 

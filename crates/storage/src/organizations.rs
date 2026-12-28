@@ -1531,13 +1531,28 @@ impl OrganizationStore {
 
     /// The organization's verified **and approved** domains, lower case.
     pub async fn approved_domains(&self, org_id: Uuid) -> Result<Vec<String>> {
+        let mut conn = self
+            .pool
+            .acquire()
+            .await
+            .map_err(|e| Error::Storage(format!("Failed to list approved domains: {}", e)))?;
+        self.approved_domains_in(&mut conn, org_id).await
+    }
+
+    /// [`Self::approved_domains`] on the caller's connection: a request that holds a
+    /// transaction reads through it, never through a second one from the pool.
+    pub async fn approved_domains_in(
+        &self,
+        conn: &mut PgConnection,
+        org_id: Uuid,
+    ) -> Result<Vec<String>> {
         sqlx::query_scalar(
             "SELECT lower(domain) FROM domain_verifications \
               WHERE organization_id = $1 AND verified AND approved_at IS NOT NULL \
               ORDER BY created_at",
         )
         .bind(org_id)
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *conn)
         .await
         .map_err(|e| Error::Storage(format!("Failed to list approved domains: {}", e)))
     }

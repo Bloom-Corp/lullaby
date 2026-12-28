@@ -125,7 +125,7 @@ pub async fn finish_deactivation_in(
         .sso_links()
         .end_org_sessions_in(conn, user_id, org_id)
         .await?;
-    let reach = scim.account_reach(org_id, user_id).await?;
+    let reach = scim.account_reach_in(conn, org_id, user_id).await?;
     let mut account_suspended = false;
     if suspends_account(&reach)
         && state

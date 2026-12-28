@@ -262,6 +262,7 @@ pub async fn create_user(
     }
     let outcome = match matching::decide(
         &state,
+        &mut tx,
         ctx.organization_id,
         directory_state,
         parsed.work_email.as_deref(),
@@ -390,6 +391,7 @@ where
         }
         let outcome = match matching::decide(
             state,
+            &mut tx,
             ctx.organization_id,
             directory_state,
             parsed.work_email.as_deref(),

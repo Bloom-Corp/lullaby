@@ -364,12 +364,29 @@ impl SsoLinkStore {
 
     /// Whether the account holds any SSO link in this organization (whatever its IdP key).
     pub async fn has_link_in_org(&self, organization_id: Uuid, user_id: Uuid) -> Result<bool> {
+        let mut conn = self
+            .pool
+            .acquire()
+            .await
+            .map_err(|e| Error::Storage(format!("Failed to read SSO links: {e}")))?;
+        self.has_link_in_org_in(&mut conn, organization_id, user_id)
+            .await
+    }
+
+    /// [`Self::has_link_in_org`] on the caller's connection: a request that holds a
+    /// transaction reads through it, never through a second one from the pool.
+    pub async fn has_link_in_org_in(
+        &self,
+        conn: &mut PgConnection,
+        organization_id: Uuid,
+        user_id: Uuid,
+    ) -> Result<bool> {
         sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM sso_links WHERE organization_id = $1 AND user_id = $2)",
         )
         .bind(organization_id)
         .bind(user_id)
-        .fetch_one(&self.pool)
+        .fetch_one(&mut *conn)
         .await
         .map_err(|e| Error::Storage(format!("Failed to read SSO links: {e}")))
     }

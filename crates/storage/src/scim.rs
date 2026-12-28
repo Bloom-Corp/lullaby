@@ -1239,6 +1239,23 @@ impl ScimStore {
         organization_id: Uuid,
         user_id: Uuid,
     ) -> Result<ReachFacts, Error> {
+        let mut conn = self
+            .pool
+            .acquire()
+            .await
+            .map_err(storage_err("read the account's reach"))?;
+        self.account_reach_in(&mut conn, organization_id, user_id)
+            .await
+    }
+
+    /// [`Self::account_reach`] on the caller's connection: a request that holds a
+    /// transaction reads through it, never through a second one from the pool.
+    pub async fn account_reach_in(
+        &self,
+        conn: &mut PgConnection,
+        organization_id: Uuid,
+        user_id: Uuid,
+    ) -> Result<ReachFacts, Error> {
         let (managed, other, phone): (bool, bool, bool) = sqlx::query_as(
             "SELECT \
                EXISTS (SELECT 1 FROM users WHERE id = $2 AND managed_by_org_id = $1), \
@@ -1250,7 +1267,7 @@ impl ScimStore {
         )
         .bind(organization_id)
         .bind(user_id)
-        .fetch_one(&self.pool)
+        .fetch_one(&mut *conn)
         .await
         .map_err(storage_err("read the account's reach"))?;
         Ok(ReachFacts {
@@ -1676,6 +1693,23 @@ impl ScimStore {
         directory_id: Uuid,
         group_ids: &[Uuid],
     ) -> Result<Vec<GroupMemberRef>, Error> {
+        let mut conn = self
+            .pool
+            .acquire()
+            .await
+            .map_err(storage_err("read the groups' members"))?;
+        self.members_of_groups_in(&mut conn, directory_id, group_ids)
+            .await
+    }
+
+    /// [`Self::members_of_groups`] on the caller's connection: a request that holds a
+    /// transaction reads through it, never through a second one from the pool.
+    pub async fn members_of_groups_in(
+        &self,
+        conn: &mut PgConnection,
+        directory_id: Uuid,
+        group_ids: &[Uuid],
+    ) -> Result<Vec<GroupMemberRef>, Error> {
         sqlx::query_as::<_, GroupMemberRef>(
             "SELECT m.group_id, u.id AS scim_user_id, COALESCE(u.display_name, u.user_name) AS label \
                FROM scim_group_members m JOIN scim_users u \
@@ -1685,7 +1719,7 @@ impl ScimStore {
         )
         .bind(directory_id)
         .bind(group_ids)
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *conn)
         .await
         .map_err(storage_err("read the groups' members"))
     }
@@ -1727,12 +1761,28 @@ impl ScimStore {
     }
 
     pub async fn member_ids(&self, directory_id: Uuid, group_id: Uuid) -> Result<Vec<Uuid>, Error> {
+        let mut conn = self
+            .pool
+            .acquire()
+            .await
+            .map_err(storage_err("list the group's members"))?;
+        self.member_ids_in(&mut conn, directory_id, group_id).await
+    }
+
+    /// [`Self::member_ids`] on the caller's connection: a request that holds a
+    /// transaction reads through it, never through a second one from the pool.
+    pub async fn member_ids_in(
+        &self,
+        conn: &mut PgConnection,
+        directory_id: Uuid,
+        group_id: Uuid,
+    ) -> Result<Vec<Uuid>, Error> {
         sqlx::query_scalar(
             "SELECT scim_user_id FROM scim_group_members WHERE directory_id = $1 AND group_id = $2",
         )
         .bind(directory_id)
         .bind(group_id)
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *conn)
         .await
         .map_err(storage_err("list the group's members"))
     }

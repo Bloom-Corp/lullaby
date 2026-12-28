@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react'
+import { useState, useEffect, useCallback } from 'react'
 import { ErrorMessage, SuccessMessage } from '@/components/feedback/ErrorMessage'
 import { Link, useNavigate, useParams } from 'react-router'
 import { buttonVariants } from '@/components/shadcn/button'
@@ -135,11 +135,16 @@ export function OrganizationSettings({ orgId }: { orgId: string }) {
   const [error, setError] = useState('')
   const [iAmOwner, setIAmOwner] = useState(false)
 
-  useEffect(() => {
-    accountOrgs.members(orgId)
-      .then((list) => setIAmOwner(list.some((m) => m.user_id === auth.user?.id && m.role === 'owner')))
+  // The viewer's own row, asked for by id: the whole member list can be tens of thousands of rows.
+  const readOwnership = useCallback(() => {
+    const me = auth.user?.id
+    if (!me) return
+    accountOrgs.membersPage(orgId, { limit: 1, q: me })
+      .then(({ members }) => setIAmOwner(members.some((m) => m.user_id === me && m.role === 'owner')))
       .catch(() => { /* the server still decides */ })
   }, [orgId, auth.user?.id])
+
+  useEffect(() => { readOwnership() }, [readOwnership])
 
   useEffect(() => {
     Promise.all([accountOrgs.tree(orgId), accountOrgs.scopes(orgId)])
@@ -219,7 +224,7 @@ export function OrganizationSettings({ orgId }: { orgId: string }) {
             <TabsTrigger value="children">Children</TabsTrigger>
           </TabsList>
         </div>
-        <TabsContent value="members"><OrgMembersTab orgId={orgId} orgName={org.name} scopes={scopes} myUserId={auth.user?.id} onLeft={back} isOwner={iAmOwner || auth.isAdmin} /></TabsContent>
+        <TabsContent value="members"><OrgMembersTab orgId={orgId} orgName={org.name} scopes={scopes} myUserId={auth.user?.id} onLeft={back} onOwnershipMoved={readOwnership} isOwner={iAmOwner || auth.isAdmin} /></TabsContent>
         <TabsContent value="invitations"><OrgInvitationsTab orgId={orgId} scopes={scopes} /></TabsContent>
         <TabsContent value="autojoin"><OrgAutoJoinTab orgId={orgId} scopes={scopes} /></TabsContent>
         <TabsContent value="roles">

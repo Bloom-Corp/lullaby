@@ -108,7 +108,7 @@ pub struct UserStats {
 }
 
 /// `\`, `%` and `_` escaped so a search term matches literally in `ILIKE ... ESCAPE '\'`.
-fn like_pattern(term: &str) -> String {
+pub(crate) fn like_pattern(term: &str) -> String {
     let mut out = String::with_capacity(term.len() + 2);
     out.push('%');
     for c in term.chars() {

@@ -10,9 +10,11 @@ use lullaby_common::{
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
+use crate::audit::{decode_cursor, encode_cursor};
 use crate::org_custom_roles::{AdminRoles, RoleError};
 use crate::secrets::{aad_sso_config, crypto_err};
 use crate::sso_drafts::SsoDraft;
+use crate::users::like_pattern;
 
 /// Columns of `organizations` read into `OrgRow`.
 const ORG_COLUMNS: &str = "id, name, slug, domains, sso_config, settings, created_at, updated_at, \
@@ -195,6 +197,25 @@ pub struct MemberContact {
     pub name: Option<String>,
     pub email: String,
     pub phone: Option<String>,
+}
+
+/// Which members [`OrganizationStorage::list_organization_members_page`] answers.
+pub struct MemberPageQuery<'a> {
+    /// The `next_cursor` of the page before; `None` starts at the first member.
+    pub cursor: Option<&'a str>,
+    /// A user id, or text that the name or the contact contains.
+    pub search: Option<&'a str>,
+    /// The search reads the whole email address and the phone number. Without it, only the email's
+    /// domain: a caller who is shown masked contacts must not confirm an address by guessing it.
+    pub search_full_contacts: bool,
+    pub limit: usize,
+}
+
+/// One page of members with their contacts, in join order.
+pub struct MemberPage {
+    pub members: Vec<(OrganizationMember, Option<MemberContact>)>,
+    /// `Some` when more members follow.
+    pub next_cursor: Option<String>,
 }
 
 /// Input of `create_invitation`.
@@ -1270,6 +1291,78 @@ impl OrganizationStore {
             .await
             .map_err(|e| Error::Storage(format!("Failed to list members: {}", e)))?;
         Ok(rows.into_iter().map(|r| r.into()).collect())
+    }
+
+    /// Up to `query.limit` members with their contacts, in one statement, in join order (the user
+    /// id breaks ties).
+    pub async fn list_organization_members_page(
+        &self,
+        org_id: Uuid,
+        query: MemberPageQuery<'_>,
+    ) -> Result<MemberPage> {
+        let after = query
+            .cursor
+            .map(|c| {
+                decode_cursor(c).ok_or_else(|| Error::Validation("invalid cursor".to_string()))
+            })
+            .transpose()?;
+        let mut sql = sqlx::QueryBuilder::new(
+            "SELECT m.*, u.name AS contact_name, u.email AS contact_email, \
+                 u.phone AS contact_phone FROM (",
+        );
+        sql.push(MEMBER_SELECT)
+            .push(" WHERE om.organization_id = ")
+            .push_bind(org_id);
+        if let Some((joined_at, user_id)) = after {
+            sql.push(" AND (om.joined_at, om.user_id) > (")
+                .push_bind(joined_at)
+                .push(", ")
+                .push_bind(user_id)
+                .push(")");
+        }
+        match query.search.map(|q| (q, Uuid::parse_str(q))) {
+            // An id finds its one row through the unique index.
+            Some((_, Ok(id))) => {
+                sql.push(" AND om.user_id = ").push_bind(id);
+            }
+            Some((text, Err(_))) => {
+                let pattern = like_pattern(text);
+                sql.push(
+                    " AND EXISTS (SELECT 1 FROM users s WHERE s.id = om.user_id AND (s.name ILIKE ",
+                )
+                .push_bind(pattern.clone());
+                if query.search_full_contacts {
+                    sql.push(" ESCAPE '\\' OR s.email ILIKE ")
+                        .push_bind(pattern.clone());
+                    sql.push(" ESCAPE '\\' OR s.phone ILIKE ")
+                        .push_bind(pattern);
+                } else {
+                    sql.push(" ESCAPE '\\' OR substring(s.email from '@[^@]*$') ILIKE ")
+                        .push_bind(pattern);
+                }
+                sql.push(" ESCAPE '\\'))");
+            }
+            None => {}
+        }
+        // One row past the page says whether there is a next one.
+        sql.push(" ORDER BY om.joined_at, om.user_id LIMIT ")
+            .push_bind(i64::try_from(query.limit.saturating_add(1)).unwrap_or(i64::MAX))
+            .push(") m LEFT JOIN users u ON u.id = m.user_id ORDER BY m.joined_at, m.user_id");
+        let mut rows = sql
+            .build_query_as::<MemberPageRow>()
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| Error::Storage(format!("Failed to list members: {}", e)))?;
+        let more = rows.len() > query.limit;
+        rows.truncate(query.limit);
+        let next_cursor = rows
+            .last()
+            .filter(|_| more)
+            .map(|r| encode_cursor(r.member.joined_at, r.member.user_id));
+        Ok(MemberPage {
+            members: rows.into_iter().map(MemberPageRow::split).collect(),
+            next_cursor,
+        })
     }
 
     /// Name, email and phone of every member of `org_id`, one query (join on `users`).
@@ -3105,6 +3198,28 @@ struct MemberRow {
     invited_by: Option<Uuid>,
     role_names: Vec<String>,
     custom_roles: serde_json::Value,
+}
+
+#[derive(sqlx::FromRow)]
+struct MemberPageRow {
+    #[sqlx(flatten)]
+    member: MemberRow,
+    contact_name: Option<String>,
+    contact_email: Option<String>,
+    contact_phone: Option<String>,
+}
+
+impl MemberPageRow {
+    fn split(self) -> (OrganizationMember, Option<MemberContact>) {
+        let user_id = self.member.user_id;
+        let contact = self.contact_email.map(|email| MemberContact {
+            user_id,
+            name: self.contact_name,
+            email,
+            phone: self.contact_phone,
+        });
+        (self.member.into(), contact)
+    }
 }
 
 impl From<MemberRow> for OrganizationMember {

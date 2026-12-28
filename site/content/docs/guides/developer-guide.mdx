@@ -204,6 +204,17 @@ curl https://your-lullaby-instance/userinfo \
 | `/organizations/:org_id/members` | GET/POST | Member management |
 | `/organizations/:org_id/members/:user_id` | PUT/DELETE | Update/remove member |
 
+`GET /organizations/:org_id/members` answers every member as one array. For a large organization ask for a page:
+
+| Parameter | Meaning |
+|-----------|---------|
+| `limit` | Members per page, at most 200. Without it the other two parameters are ignored and the answer is the whole list. |
+| `cursor` | The `x-next-cursor` header of the page before. The last page has no such header. |
+| `q` | Up to 100 characters: a whole user id, or text in the name or the email domain (`@example.com`). A platform administrator's search also reads the whole address and the phone number, which only they are shown. |
+
+Pages are in join order, and each row has the same shape as in the whole list. A browser app on another origin cannot
+read `x-next-cursor` (cross-origin answers expose no response headers), so read pages from your server.
+
 ### SSO Login (public)
 
 | Endpoint | Method | Description |

@@ -220,6 +220,8 @@ mod factor_change_tests;
 #[cfg(test)]
 mod factor_enrol_tests;
 #[cfg(test)]
+mod member_page_tests;
+#[cfg(test)]
 mod merge_tests;
 #[cfg(test)]
 mod org_archive_tests;

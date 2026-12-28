@@ -3,6 +3,12 @@ use lullaby_common::{Jwks, OpenIdConfiguration};
 
 use crate::AppState;
 
+/// What verifiers may keep for a minute: the JWKS and the two discovery documents. None depends on
+/// the request, so a shared cache cannot mix answers up. `security_headers_middleware` keeps a
+/// `public` Cache-Control (every other API response is `no-store`).
+const VERIFIER_CACHE: [(header::HeaderName, &str); 1] =
+    [(header::CACHE_CONTROL, "public, max-age=60")];
+
 /// RFC 8414 authorization server metadata. Every capability list is taken from
 /// the OIDC discovery document so the two can never disagree; only the
 /// endpoint paths differ (`/oauth/*` aliases).
@@ -49,27 +55,27 @@ impl OAuthAuthorizationServerMetadata {
 }
 
 /// GET /.well-known/oauth-authorization-server - RFC 8414 metadata
-pub async fn oauth_authorization_server(
-    State(state): State<AppState>,
-) -> Json<OAuthAuthorizationServerMetadata> {
-    Json(OAuthAuthorizationServerMetadata::new(
-        &state.config.jwt.issuer,
-    ))
+pub async fn oauth_authorization_server(State(state): State<AppState>) -> impl IntoResponse {
+    (
+        VERIFIER_CACHE,
+        Json(OAuthAuthorizationServerMetadata::new(
+            &state.config.jwt.issuer,
+        )),
+    )
 }
 
 /// GET /.well-known/openid-configuration - OIDC Discovery endpoint
-pub async fn openid_configuration(State(state): State<AppState>) -> Json<OpenIdConfiguration> {
-    Json(OpenIdConfiguration::new(&state.config.jwt.issuer))
+pub async fn openid_configuration(State(state): State<AppState>) -> impl IntoResponse {
+    (
+        VERIFIER_CACHE,
+        Json(OpenIdConfiguration::new(&state.config.jwt.issuer)),
+    )
 }
 
 /// GET /.well-known/jwks.json - JSON Web Key Set endpoint. Cacheable for a minute: verifiers poll
-/// it, and a new key is published 30 minutes before it signs. `security_headers_middleware` keeps
-/// a `public` Cache-Control (every other response is `no-store`).
+/// it, and a new key is published 30 minutes before it signs.
 pub async fn jwks(State(state): State<AppState>) -> impl IntoResponse {
-    (
-        [(header::CACHE_CONTROL, "public, max-age=60")],
-        Json::<Jwks>(state.key_ring.jwks()),
-    )
+    (VERIFIER_CACHE, Json::<Jwks>(state.key_ring.jwks()))
 }
 
 #[cfg(test)]

@@ -49,6 +49,10 @@ Lullaby publishes its configuration at:
 GET /.well-known/openid-configuration
 ```
 
+It answers `Cache-Control: public, max-age=60`, as do `/.well-known/oauth-authorization-server` and
+the JWKS, so a verifier need not fetch it for every token. After you change the issuer, a verifier may keep the old
+document for up to a minute.
+
 **Response:**
 ```json
 {

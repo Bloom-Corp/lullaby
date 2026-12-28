@@ -166,7 +166,7 @@ Other redirect parameters (for example a post-sign-in `redirect`) were not trace
 | Threat | Control | Operator duty |
 |---|---|---|
 | Argon2 exhaustion | Argon2id at 19,456 KiB, 2 iterations; a semaphore caps concurrent hashes (`crates/auth/src/password.rs`); parameters in stored hashes are capped | Size the semaphore to your CPU |
-| Request floods | Tiers per address (`auth` 10, `otp` 5, `lookup` 20, `token` 30, `sso` 120, `general` 60 a minute); counts in the cache with a local fallback ([Rate limiting](../operations/rate-limiting.mdx)) | Limit volume at the proxy. Volume attacks are out of scope here |
+| Request floods | Tiers per address (`auth` 10, `otp` 5, `lookup` 20, `token` 30, `sso` 120, `published` 1,200, `general` 60 a minute); counts in the cache with a local fallback ([Rate limiting](../operations/rate-limiting.mdx)) | Limit volume at the proxy. Volume attacks are out of scope here |
 | Large SAML bodies | 256 KiB cap before decoding | None |
 
 ### Supply chain (T)

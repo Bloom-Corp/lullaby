@@ -91,6 +91,16 @@ Set the timeouts in front of Lullaby to match:
 - **Apps and SDKs calling Lullaby:** a timeout of at least `server.request_timeout_secs`, longer for
   `/admin/users/export`, which streams.
 
+## Writing audit events
+
+Every audit event is appended to one hash chain, so writes take turns on its head (the single `audit_chain_head`
+row), across all replicas. An append is one SQL statement, which the database commits without waiting for the server
+again: the head isn't held over the network, and a server whose connection vanishes can't leave it locked. A write
+waits at most 5 seconds for the head, then fails.
+
+Some SCIM directory work (deactivation, reactivation, the role changes a group brings, a dry run) writes its event in
+the same transaction as the change, and does hold the head from the event until that transaction commits.
+
 ## Known gaps
 
 These are open. Plan around them until they close.

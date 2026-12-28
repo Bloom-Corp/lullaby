@@ -37,6 +37,57 @@ const EVENT_SELECT: &str = "SELECT id, COALESCE(key, 'Legacy.' || action) AS key
      user_id, action, actor, targets, context, organization_id, result, error, metadata, \
      details, encode(hash, 'hex') AS hash, encode(prev_hash, 'hex') AS prev_hash";
 const LEGACY_BATCH: i64 = 500;
+
+/// SQL for the text `to_rfc3339_opts(SecondsFormat::Micros, true)` prints for the timestamptz
+/// column `ts`: the one part of the hash input that is only known under the chain head lock.
+/// The year follows chrono: four digits for 0000 to 9999 (PostgreSQL's 1 BC is year 0), a sign
+/// and at least four digits outside that. `TimeZone` and `DateStyle` do not affect it.
+macro_rules! chain_timestamp_sql {
+    () => {
+        "(SELECT CASE WHEN y > 9999 THEN '+' || y::text \
+                 WHEN y >= 0 THEN lpad(y::text, 4, '0') \
+                 ELSE '-' || lpad((-y)::text, 4, '0') END \
+             || to_char(ts AT TIME ZONE 'UTC', '-MM-DD\"T\"HH24:MI:SS.US\"Z\"') \
+          FROM (SELECT extract(year FROM ts AT TIME ZONE 'UTC')::int AS e) x, \
+          LATERAL (SELECT CASE WHEN x.e < 0 THEN x.e + 1 ELSE x.e END AS y) z)"
+    };
+}
+
+/// The whole append in one statement, so the single head row is never locked while the server
+/// waits for the client: lock the head, floor the timestamp, hash, move the head, insert.
+///
+/// Parameters: `$1` to `$17` are the row (`$7` the event's timestamp; `$16` and `$17` the bytes
+/// of the canonical JSON before and after the timestamp text) and `$18` the lock timeout.
+///
+/// Under READ COMMITTED, `FOR UPDATE` that waited for another writer returns the head row as
+/// that writer committed it, not as this statement's snapshot saw it, and everything is computed
+/// from that returned row. The `WHERE` sub-select runs before the row can be locked, so the lock
+/// timeout is set in time. The insert reads from the head update: no row is stored unless the
+/// head moved, and a failed insert undoes the move.
+const APPEND_SQL: &str = concat!(
+    "WITH head AS MATERIALIZED ( \
+         SELECT last_hash AS prev, \
+                greatest($7::timestamptz, last_timestamp + interval '1 microsecond') AS ts \
+         FROM audit_chain_head \
+         WHERE id = (SELECT set_config('lock_timeout', $18, TRUE) IS NOT NULL) \
+         FOR UPDATE), \
+     link AS MATERIALIZED ( \
+         SELECT prev, ts, sha256(coalesce(prev, ''::bytea) || $16::bytea \
+                || convert_to(",
+    chain_timestamp_sql!(),
+    ", 'UTF8') || $17::bytea) AS hash FROM head), \
+     moved AS ( \
+         UPDATE audit_chain_head SET last_hash = link.hash, last_timestamp = link.ts, \
+                last_id = $1 \
+         FROM link WHERE audit_chain_head.id = TRUE \
+         RETURNING link.prev, link.ts, link.hash) \
+     INSERT INTO audit_logs (id, user_id, action, ip_address, user_agent, details, timestamp, \
+         key, actor, targets, context, organization_id, result, error, metadata, prev_hash, \
+         hash) \
+     SELECT $1, $2, $3, $4, $5, $6, ts, $8, $9, $10, $11, $12, $13, $14, $15, prev, hash \
+     FROM moved \
+     RETURNING timestamp"
+);
 /// `maintenance_runs.name` of [`AuditStore::redact_legacy_audit_details`].
 pub const REDACT_LEGACY_DETAILS_RUN: &str = "redact_legacy_audit_details";
 
@@ -330,24 +381,25 @@ impl AuditStore {
 
     /// Append `event` to the audit log and the tamper-evident chain.
     ///
-    /// In one transaction: lock the single `audit_chain_head` row, read the previous hash, set
-    /// `timestamp = max(event.timestamp, head.timestamp + 1 microsecond)` (so `(timestamp, id)`
-    /// order is chain order), compute `hash = sha256(prev_hash || canonical_json(row))` in the
-    /// database (`sha256()`; no hashing crate is needed here), insert the row and move the head.
-    /// Writers serialize on the head row only and wait at most the chain lock timeout (5 s by default).
+    /// In one autocommit statement (`APPEND_SQL`): lock the single `audit_chain_head` row, read
+    /// the previous hash, set `timestamp = max(event.timestamp, head.timestamp + 1 microsecond)`
+    /// (so `(timestamp, id)` order is chain order), compute
+    /// `hash = sha256(prev_hash || canonical_json(row))` in the database (`sha256()`; no hashing
+    /// crate is needed here), insert the row and move the head. The database commits without
+    /// another message from this process, so a connection that vanishes cannot leave the head
+    /// locked. Writers serialize on the head row only and wait at most the chain lock timeout
+    /// (5 s by default).
     ///
     /// The brief asked for `FOR UPDATE SKIP LOCKED`; that returns no row while another writer
     /// holds the head, which would force a retry loop around every audit write. A plain
     /// `FOR UPDATE` blocks until the head is free, which is the same serialization.
     pub async fn record_event(&self, event: &AuditEvent) -> Result<()> {
-        let ctx = |what: &'static str| {
-            move |e: sqlx::Error| {
-                Error::Storage(format!("Failed to store audit event ({what}): {e}"))
-            }
-        };
-        let mut tx = self.pool.begin().await.map_err(ctx("begin"))?;
-        let pending = self.record_event_in(&mut tx, event).await?;
-        tx.commit().await.map_err(ctx("commit"))?;
+        let mut conn =
+            self.pool.acquire().await.map_err(|e| {
+                Error::Storage(format!("Failed to store audit event (connect): {e}"))
+            })?;
+        let pending = self.record_event_in(&mut conn, event).await?;
+        drop(conn);
         // The one place hook events are emitted for a self-contained write: after the commit, so
         // a hook never announces a row that rolled back. A failing dispatcher cannot fail the
         // audit write.
@@ -359,7 +411,7 @@ impl AuditStore {
 
     /// [`Self::record_event`] on the caller's transaction, for a change that must be atomic with
     /// its audit row (a directory deactivation). It locks the single `audit_chain_head` row until
-    /// the caller commits, and its `SET LOCAL lock_timeout` lasts to the end of that transaction,
+    /// the caller commits, and its local `lock_timeout` lasts to the end of that transaction,
     /// so call it **as the last statement before the commit**.
     ///
     /// It never dispatches a hook. When the key fires one it returns it as a [`PendingHook`], and
@@ -373,85 +425,39 @@ impl AuditStore {
         if !audit_key::is_valid(&event.key) {
             return Err(Error::Validation("invalid audit key".to_string()));
         }
-        let ctx = |what: &'static str| {
-            move |e: sqlx::Error| {
-                Error::Storage(format!("Failed to store audit event ({what}): {e}"))
-            }
-        };
-        let mut row = NewRow::from_event(event)?;
+        let row = NewRow::from_event(event)?;
+        let payload = row.chain_payload();
+        let (before, after) = split_at_timestamp(&payload, row.timestamp)
+            .ok_or_else(|| Error::Internal("audit payload has no timestamp".to_string()))?;
 
-        sqlx::query(&format!(
-            "SET LOCAL lock_timeout = '{}s'",
-            self.chain_lock_timeout_secs
-        ))
-        .execute(&mut *conn)
-        .await
-        .map_err(ctx("lock timeout"))?;
-        let head: (Option<Vec<u8>>, Option<DateTime<Utc>>) = sqlx::query_as(
-            "SELECT last_hash, last_timestamp FROM audit_chain_head WHERE id = TRUE FOR UPDATE",
-        )
-        .fetch_one(&mut *conn)
-        .await
-        .map_err(ctx("chain head"))?;
-        let (prev_hash, last_ts) = head;
-
-        if let Some(last) = last_ts {
-            let floor = last + chrono::Duration::microseconds(1);
-            if row.timestamp < floor {
-                row.timestamp = floor;
-            }
-        }
-        let mut buf = prev_hash.clone().unwrap_or_default();
-        buf.extend_from_slice(row.chain_payload().as_bytes());
-        let (hash,): (Vec<u8>,) = sqlx::query_as("SELECT sha256($1::bytea)")
-            .bind(&buf)
-            .fetch_one(&mut *conn)
+        let stored_at: DateTime<Utc> = sqlx::query_scalar(APPEND_SQL)
+            .bind(row.id)
+            .bind(row.user_id)
+            .bind(&row.action)
+            .bind(&row.ip_address)
+            .bind(&row.user_agent)
+            .bind(&row.details)
+            .bind(row.timestamp)
+            .bind(&row.key)
+            .bind(&row.actor)
+            .bind(&row.targets)
+            .bind(&row.context)
+            .bind(row.organization_id)
+            .bind(&row.result)
+            .bind(&row.error)
+            .bind(&row.metadata)
+            .bind(before.as_bytes())
+            .bind(after.as_bytes())
+            .bind(format!("{}s", self.chain_lock_timeout_secs))
+            .fetch_one(conn)
             .await
-            .map_err(ctx("hash"))?;
-
-        sqlx::query(
-            "INSERT INTO audit_logs (id, user_id, action, ip_address, user_agent, details, \
-                 timestamp, key, actor, targets, context, organization_id, result, error, \
-                 metadata, prev_hash, hash) \
-                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)",
-        )
-        .bind(row.id)
-        .bind(row.user_id)
-        .bind(&row.action)
-        .bind(&row.ip_address)
-        .bind(&row.user_agent)
-        .bind(&row.details)
-        .bind(row.timestamp)
-        .bind(&row.key)
-        .bind(&row.actor)
-        .bind(&row.targets)
-        .bind(&row.context)
-        .bind(row.organization_id)
-        .bind(&row.result)
-        .bind(&row.error)
-        .bind(&row.metadata)
-        .bind(&prev_hash)
-        .bind(&hash)
-        .execute(&mut *conn)
-        .await
-        .map_err(ctx("insert"))?;
-
-        sqlx::query(
-            "UPDATE audit_chain_head SET last_hash = $1, last_timestamp = $2, last_id = $3 \
-                 WHERE id = TRUE",
-        )
-        .bind(&hash)
-        .bind(row.timestamp)
-        .bind(row.id)
-        .execute(&mut *conn)
-        .await
-        .map_err(ctx("move head"))?;
+            .map_err(|e| Error::Storage(format!("Failed to store audit event (append): {e}")))?;
         Ok(HookEvent::for_audit_key(&row.key)
             .filter(|hook| hook.fires_for(event.result))
             .map(|hook| PendingHook {
                 hook,
                 event: event.clone(),
-                created_at: row.timestamp,
+                created_at: stored_at,
             }))
     }
 
@@ -1457,6 +1463,16 @@ fn canonical_json(v: &Value, out: &mut String) {
     }
 }
 
+/// `payload` cut around the text of its `timestamp` value: what precedes it and what follows.
+/// The last match is the row's own member: only the strings `user_agent` and `user_id` come
+/// after it, and a quote inside a JSON string is always escaped.
+fn split_at_timestamp(payload: &str, timestamp: DateTime<Utc>) -> Option<(&str, &str)> {
+    const MEMBER: &str = "\"timestamp\":\"";
+    let text = timestamp.to_rfc3339_opts(SecondsFormat::Micros, true);
+    let start = payload.rfind(&format!("{MEMBER}{text}\""))? + MEMBER.len();
+    Some((&payload[..start], &payload[start + text.len()..]))
+}
+
 /// The row as it will be stored. `chain_payload` is the same function the verifier applies to
 /// the row it reads back, so what is hashed is exactly what is stored.
 struct NewRow {
@@ -1981,6 +1997,86 @@ fn str_to_login_method(s: &str) -> LoginMethod {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn split_at_timestamp_cuts_the_rows_own_member() {
+        let mut event = AuditEvent::new("Test.Split").error("\"timestamp\":\"");
+        event.details = Some("\"timestamp\":\"".to_string());
+        let decoy = event.timestamp.to_rfc3339_opts(SecondsFormat::Micros, true);
+        let decoy = format!("\"timestamp\":\"{decoy}\"");
+        event.context.user_agent = Some(decoy.clone());
+        event.metadata = Some(json!({ "timestamp": decoy }));
+        let row = NewRow::from_event(&event).unwrap();
+        let payload = row.chain_payload();
+        let (before, after) = split_at_timestamp(&payload, row.timestamp).unwrap();
+        assert!(before.ends_with(",\"timestamp\":\""));
+        assert!(after.starts_with("\",\"user_agent\":"));
+        let text = row.timestamp.to_rfc3339_opts(SecondsFormat::Micros, true);
+        assert_eq!(format!("{before}{text}{after}"), payload);
+    }
+
+    /// DB-backed; a no-op without `LULLABY_TEST_DATABASE_URL`. The SQL that writes the
+    /// timestamp into the hash input prints what chrono prints, whatever the session settings.
+    #[tokio::test]
+    async fn the_sql_timestamp_text_matches_chrono() {
+        use crate::test_db::{db_gate, Gate, DATABASE_URL_ENV, REQUIRE_DB_ENV};
+        let url = std::env::var(DATABASE_URL_ENV).ok();
+        let require = std::env::var(REQUIRE_DB_ENV).ok();
+        let url = match db_gate(url.as_deref(), require.as_deref()) {
+            Gate::Run(url) => url,
+            Gate::Skip => return,
+            Gate::Fail(reason) => panic!("{reason}"),
+        };
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .connect(&url)
+            .await
+            .unwrap();
+        for setting in [
+            "SET TimeZone = 'Asia/Kathmandu'",
+            "SET DateStyle = 'SQL, DMY'",
+        ] {
+            sqlx::query(setting).execute(&pool).await.unwrap();
+        }
+        // Unix microseconds: the epoch and each side of it, the ends of seconds, leap day,
+        // years 0, 1 BC, 2 BC, 100 BC, 1, 999, 9999, 10000 and 250000.
+        let mut micros: Vec<i64> = vec![
+            0,
+            1,
+            -1,
+            999_999,
+            1_000_000,
+            1_709_251_199_999_999,
+            -62_167_219_200_000_000,
+            -62_167_219_200_000_001,
+            -62_200_000_000_000_000,
+            -65_300_000_000_000_000,
+            -62_135_596_800_000_000,
+            -30_600_000_000_000_001,
+            253_402_300_799_999_999,
+            253_402_300_800_000_000,
+            7_800_000_000_000_000_000,
+        ];
+        // And a spread across four centuries, varying every field.
+        micros.extend((0..5_000_i64).map(|i| -6_000_000_000_000_000 + i * 2_534_023_007_919));
+        let times: Vec<DateTime<Utc>> = micros
+            .iter()
+            .map(|&m| DateTime::from_timestamp_micros(m).unwrap())
+            .collect();
+        let printed: Vec<String> = sqlx::query_scalar(concat!(
+            "SELECT ",
+            chain_timestamp_sql!(),
+            " FROM unnest($1::timestamptz[]) WITH ORDINALITY AS t(ts, n) ORDER BY n"
+        ))
+        .bind(&times)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        for (ts, sql) in times.iter().zip(&printed) {
+            assert_eq!(sql, &ts.to_rfc3339_opts(SecondsFormat::Micros, true));
+        }
+        assert_eq!(printed.len(), times.len());
+    }
 
     fn canon(v: &Value) -> String {
         let mut out = String::new();

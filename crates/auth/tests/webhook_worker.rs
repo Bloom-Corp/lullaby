@@ -45,6 +45,11 @@ async fn env() -> Option<Env> {
         Gate::Fail(reason) => panic!("{reason}"),
     };
     let serial = SERIAL.lock().await;
+    // First the shared schema: migration 1 installs `uuid-ossp` in the first schema of the search
+    // path, and on a new database that would be this file's, where no other test finds it.
+    Storage::connect(&base, &DatabaseConfig::default())
+        .await
+        .unwrap();
     ensure_schema(&base, SCHEMA).await.unwrap();
     let url = url_in_schema(&base, SCHEMA);
     let storage = Arc::new(

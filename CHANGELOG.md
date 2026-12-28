@@ -312,6 +312,10 @@ Webhooks headers) are planned to go through one before 1.0 (`ROADMAP.md`).
 
 ### Fixed
 
+- A person in hundreds or thousands of organizations no longer makes token refresh, sign-in, organization switching
+  and organization routes slow. Scope names were read for every seat the person holds, and once PostgreSQL moved the
+  prepared statement to its generic plan the work could grow with the square of that number. Only the organizations in the
+  token (or asked about) and those above them are read now. The claims are the same.
 - `lettre` 0.11.26, the email sender. It fixes RUSTSEC-2026-0669 (line breaks in SMTP command arguments allowed
   SMTP command injection), RUSTSEC-2026-0668 (CR and LF in custom header names), RUSTSEC-2026-0666 (quadratic line-ending
   conversion, a denial of service), RUSTSEC-2026-0665 (`FileTransport` path traversal; Lullaby doesn't use it) and

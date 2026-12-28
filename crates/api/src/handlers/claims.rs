@@ -172,17 +172,13 @@ async fn build_unbound(
     .await
 }
 
-/// Memberships scanned for a bound session, so its organization is found even when the person
-/// has more seats than [`MAX_TENANTS`].
+/// Memberships a bound session's organization is looked for in, so it is found even when the
+/// person has more seats than [`MAX_TENANTS`].
 const BOUND_TENANT_SCAN: usize = 1000;
 
 async fn build_bound(state: &AppState, req: &ClaimsRequest<'_>, sso_org_id: Uuid) -> LullabyClaims {
     let user_id = req.user_id;
-    let (tenants, _) = load_tenants(state, user_id, BOUND_TENANT_SCAN).await;
-    let tenants: Vec<UserTenant> = tenants
-        .into_iter()
-        .filter(|t| t.organization_id == sso_org_id)
-        .collect();
+    let tenants = load_bound_tenant(state, user_id, sso_org_id).await;
     // Only the bound organization is ever the active one, so a template's `org` sources can
     // never read another.
     let active = match req.active_org {
@@ -219,6 +215,18 @@ async fn load_tenants(state: &AppState, user_id: Uuid, limit: usize) -> (Vec<Use
         Err(e) => {
             tracing::error!(user_id = %user_id, error = %e, "Failed to load tenants for token claims");
             (Vec::new(), false)
+        }
+    }
+}
+
+/// The bound organization's entry of `tenants`, or nothing when the person has no active seat.
+async fn load_bound_tenant(state: &AppState, user_id: Uuid, org_id: Uuid) -> Vec<UserTenant> {
+    let orgs = state.storage.organizations();
+    match orgs.user_tenant(user_id, org_id, BOUND_TENANT_SCAN).await {
+        Ok(found) => found.into_iter().collect(),
+        Err(e) => {
+            tracing::error!(user_id = %user_id, error = %e, "Failed to load tenants for token claims");
+            Vec::new()
         }
     }
 }

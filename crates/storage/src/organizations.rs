@@ -344,22 +344,58 @@ pub struct OrganizationSearch<'a> {
 /// store's [`SecretBox`] whenever the document is written, and decrypted when an organization
 /// is read; callers only see plaintext.
 /// The SQL behind every statement that turns a member's roles into scope names: one row
-/// `(organization_id, user_id, scope)` per scope a member holds in an organization through a
-/// template role or a custom role, with the status and ancestor rules left to
-/// the caller. One definition, so `user_tenants` (the token's `tenants[].scopes`),
+/// `(organization_id, scope)` per scope the user (`user`, a bind parameter) holds through a
+/// template role or a custom role on an `active` seat in one of `organizations` (a `uuid[]`
+/// expression). Which organizations are asked about, their status and ancestry, is left to the
+/// caller. One definition, so `user_tenants` (the token's `tenants[].scopes`),
 /// `effective_scopes` (`active_org.permissions`, `require_manage`) and `direct_scopes`
-/// (`require_credential_admin`) cannot disagree about what a custom role grants. Used as a
-/// subquery: `FROM (<this>) ms`.
-pub(crate) fn member_role_scopes_sql() -> &'static str {
-    "SELECT mr.organization_id, mr.user_id, s.name AS scope \
-       FROM organization_member_roles mr \
-       JOIN organization_role_scopes rs ON rs.org_role_id = mr.role_id \
-       JOIN organization_scopes s ON s.id = rs.scope_id \
-     UNION \
-     SELECT h.organization_id, h.user_id, s.name AS scope \
-       FROM organization_member_custom_roles h \
-       JOIN organization_custom_role_scopes crs ON crs.custom_role_id = h.custom_role_id \
-       JOIN organization_scopes s ON s.id = crs.scope_id"
+/// (`require_credential_admin`) cannot disagree about what a custom role grants. A row can
+/// repeat; callers select `DISTINCT`.
+///
+/// The `LATERAL` subqueries look rows up by key, one organization at a time, so the work follows
+/// the number of organizations asked about. The generic plan of the prepared statement has to be
+/// both bounded and no dearer on paper than a plan for the actual values, or PostgreSQL plans the
+/// statement again on every call:
+///
+/// - `LIMIT 1` on the seat lookup (`(organization_id, user_id)` is unique, so the same rows) keeps
+///   it from being turned back into a join, and tells the planner it yields one seat.
+/// - The seat lookup matches the user as a range (`>= user AND <= user`, the same rows as `=`).
+///   With `=`, an index on `user_id` alone looks as cheap as the unique key and reads all of the
+///   person's seats once per organization. On a small table that is mostly one person's it can
+///   still be chosen, where reading all of those seats costs little.
+/// - The two role lookups use `=`. A range there is estimated as a fraction of the organization's
+///   rows: with a few large organizations that makes the generic plan look dear, and every call is
+///   planned again.
+/// - `OFFSET 0` keeps a custom role's scopes a lookup of their own. A plan made while the custom
+///   role tables were empty otherwise compares every holder of a custom role with every custom
+///   role's scopes, once per organization, until the next autoanalyze replaces it.
+pub(crate) fn seat_scopes_sql(organizations: &str, user: &str) -> String {
+    format!(
+        "SELECT seat.organization_id, granted.scope \
+           FROM unnest({organizations}) AS wanted(id) \
+          CROSS JOIN LATERAL ( \
+                SELECT om.organization_id FROM organization_members om \
+                 WHERE om.organization_id = wanted.id \
+                   AND om.user_id >= {user} AND om.user_id <= {user} \
+                   AND om.status = 'active' LIMIT 1) seat \
+          CROSS JOIN LATERAL ( \
+                SELECT s.name AS scope \
+                  FROM organization_member_roles mr \
+                  JOIN organization_role_scopes rs ON rs.org_role_id = mr.role_id \
+                  JOIN organization_scopes s ON s.id = rs.scope_id \
+                 WHERE mr.organization_id = seat.organization_id \
+                   AND mr.user_id = {user} \
+                UNION ALL \
+                SELECT bundle.scope \
+                  FROM organization_member_custom_roles h \
+                 CROSS JOIN LATERAL ( \
+                       SELECT s.name AS scope \
+                         FROM organization_custom_role_scopes crs \
+                         JOIN organization_scopes s ON s.id = crs.scope_id \
+                        WHERE crs.custom_role_id = h.custom_role_id OFFSET 0) bundle \
+                 WHERE h.organization_id = seat.organization_id \
+                   AND h.user_id = {user}) granted"
+    )
 }
 
 /// The SQL condition behind [`OrganizationStore::is_privileged_account`], for the account in
@@ -2240,16 +2276,15 @@ impl OrganizationStore {
     /// have any; non-members and suspended members (per organization) contribute nothing.
     pub async fn effective_scopes(&self, org_id: Uuid, user_id: Uuid) -> Result<Vec<String>> {
         let sql = format!(
-            "SELECT DISTINCT ms.scope FROM organization_members om \
-                 JOIN ({scopes}) ms \
-                     ON ms.organization_id = om.organization_id AND ms.user_id = om.user_id \
-                 WHERE om.user_id = $2 AND om.status = 'active' AND om.organization_id IN ( \
+            "SELECT DISTINCT ms.scope FROM ({scopes}) ms ORDER BY ms.scope",
+            scopes = seat_scopes_sql(
+                "ARRAY( \
                      SELECT $1::uuid \
                      UNION \
                      SELECT unnest(string_to_array(rtrim(path, '/'), '/'))::uuid \
-                         FROM organizations WHERE id = $1 AND path <> '') \
-                 ORDER BY ms.scope",
-            scopes = member_role_scopes_sql(),
+                         FROM organizations WHERE id = $1 AND path <> '')",
+                "$2"
+            ),
         );
         let rows: Vec<(String,)> = sqlx::query_as(&sql)
             .bind(org_id)
@@ -2267,12 +2302,8 @@ impl OrganizationStore {
     /// non-member and for a seat that is not `active`.
     pub async fn direct_scopes(&self, org_id: Uuid, user_id: Uuid) -> Result<Vec<String>> {
         let sql = format!(
-            "SELECT DISTINCT ms.scope FROM organization_members om \
-                 JOIN ({scopes}) ms \
-                     ON ms.organization_id = om.organization_id AND ms.user_id = om.user_id \
-                 WHERE om.organization_id = $1 AND om.user_id = $2 AND om.status = 'active' \
-                 ORDER BY ms.scope",
-            scopes = member_role_scopes_sql(),
+            "SELECT DISTINCT ms.scope FROM ({scopes}) ms ORDER BY ms.scope",
+            scopes = seat_scopes_sql("ARRAY[$1::uuid]", "$2"),
         );
         let rows: Vec<(String,)> = sqlx::query_as(&sql)
             .bind(org_id)
@@ -2310,6 +2341,28 @@ impl OrganizationStore {
         user_id: Uuid,
         limit: usize,
     ) -> Result<(Vec<UserTenant>, bool)> {
+        self.tenants(user_id, limit, None).await
+    }
+
+    /// The entry for `org_id` in [`Self::user_tenants`] with the same `limit`, or `None` when it
+    /// is not among them. Scopes are resolved for that organization alone.
+    pub async fn user_tenant(
+        &self,
+        user_id: Uuid,
+        org_id: Uuid,
+        limit: usize,
+    ) -> Result<Option<UserTenant>> {
+        let (tenants, _) = self.tenants(user_id, limit, Some(org_id)).await?;
+        Ok(tenants.into_iter().next())
+    }
+
+    /// [`Self::user_tenants`], keeping only `only` when it is given.
+    async fn tenants(
+        &self,
+        user_id: Uuid,
+        limit: usize,
+        only: Option<Uuid>,
+    ) -> Result<(Vec<UserTenant>, bool)> {
         let ctx = |e: sqlx::Error| Error::Storage(format!("Failed to list user tenants: {}", e));
         let fetch = i64::try_from(limit).unwrap_or(i64::MAX).saturating_add(1);
         let rows: Vec<(Uuid, String, String, String, Vec<String>)> = sqlx::query_as(
@@ -2329,17 +2382,35 @@ impl OrganizationStore {
         .map_err(ctx)?;
         let truncated = rows.len() > limit;
 
-        // Scopes the user holds directly, per organization (all active memberships, not only
-        // the ones returned: an ancestor may be beyond the limit).
+        // The organizations whose seats can contribute to an entry: the listed ones and every
+        // organization above them, which may be beyond the limit.
+        let listed: Vec<_> = rows
+            .into_iter()
+            .take(limit)
+            .filter(|row| only.is_none_or(|org| row.0 == org))
+            .map(|(id, kind, slug, path, roles)| {
+                let lineage: Vec<Uuid> = std::iter::once(id)
+                    .chain(path.split('/').filter_map(|p| Uuid::parse_str(p).ok()))
+                    .collect();
+                (id, kind, slug, lineage, roles)
+            })
+            .collect();
+        let mut wanted: Vec<Uuid> = listed
+            .iter()
+            .flat_map(|row| row.3.iter().copied())
+            .collect();
+        wanted.sort_unstable();
+        wanted.dedup();
+        // The sub-select hides the array's length from the planner. Otherwise a short list makes a
+        // plan for the actual values look cheaper than the generic one, and PostgreSQL plans the
+        // statement again on every call.
         let direct_sql = format!(
-            "SELECT DISTINCT om.organization_id, ms.scope FROM organization_members om \
-                 JOIN ({scopes}) ms \
-                     ON ms.organization_id = om.organization_id AND ms.user_id = om.user_id \
-                 WHERE om.user_id = $1 AND om.status = 'active'",
-            scopes = member_role_scopes_sql(),
+            "SELECT DISTINCT ms.organization_id, ms.scope FROM ({scopes}) ms",
+            scopes = seat_scopes_sql("(SELECT $2::uuid[])", "$1"),
         );
         let direct: Vec<(Uuid, String)> = sqlx::query_as(&direct_sql)
             .bind(user_id)
+            .bind(&wanted)
             .fetch_all(&self.pool)
             .await
             .map_err(ctx)?;
@@ -2349,13 +2420,12 @@ impl OrganizationStore {
             by_org.entry(*org).or_default().push(scope.as_str());
         }
 
-        let tenants = rows
+        let tenants = listed
             .into_iter()
-            .take(limit)
-            .filter_map(|(id, kind, slug, path, roles)| {
-                let mut scopes: Vec<String> = std::iter::once(id)
-                    .chain(path.split('/').filter_map(|p| Uuid::parse_str(p).ok()))
-                    .filter_map(|org| by_org.get(&org))
+            .filter_map(|(id, kind, slug, lineage, roles)| {
+                let mut scopes: Vec<String> = lineage
+                    .iter()
+                    .filter_map(|org| by_org.get(org))
                     .flatten()
                     .map(|s| s.to_string())
                     .collect();

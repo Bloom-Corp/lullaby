@@ -80,3 +80,18 @@ also sent for older receivers and will be removed; do not build on them.
 A `2xx` answer is delivered. Anything else is retried after 1 minute, 5 minutes, 30 minutes, 2 hours, 6 hours and
 24 hours (with jitter), then marked failed. Redirects are not followed. Delivery records are kept 30 days by default
 (retention class `webhook_deliveries`).
+
+The instance that handled an event sends it at once. A retry is sent within about 2 seconds of coming due, when there
+is a free slot. Delivery is at least once and not ordered.
+
+Each instance sends independently to each receiver, so one that is slow or never answers (an attempt ends after 10
+seconds) holds only its own slots:
+
+- platform webhooks: up to 25 deliveries in flight for one webhook and 100 in all, and the webhook with the fewest in
+  flight goes first. Four receivers with a backlog that never answer can fill all 100, and the others then wait up to 10
+  seconds for a slot;
+- organization webhooks: one in flight for each webhook, across all instances, and up to 50 in all on one instance. The
+  next is sent as soon as the one before is recorded, so a receiver with a backlog gets requests one after another with
+  no pause. With more than 50 receivers that do not answer, the others wait for a free slot.
+
+On shutdown the instance claims nothing more and waits for the attempts in flight.

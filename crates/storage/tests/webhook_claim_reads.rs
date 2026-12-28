@@ -24,6 +24,7 @@ use uuid::Uuid;
 const SCHEMA: &str = "webhook_claim_reads";
 const HISTORY: i64 = 3000;
 const BACKLOG: i64 = 300;
+const ORG_HOOKS: i64 = 2000;
 
 /// Rows of `webhook_deliveries` visited so far by sequential and index scans. `pool` must hold one
 /// connection: it is that connection's counters that are flushed before they are read.
@@ -35,6 +36,21 @@ async fn rows_read(pool: &PgPool) -> i64 {
     sqlx::query_scalar(
         "SELECT (seq_tup_read + COALESCE(idx_tup_fetch, 0))::bigint FROM pg_stat_user_tables \
           WHERE relid = 'webhook_deliveries'::regclass",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+/// The same for `webhooks`.
+async fn webhooks_read(pool: &PgPool) -> i64 {
+    sqlx::query("SELECT pg_stat_force_next_flush()")
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query_scalar(
+        "SELECT (seq_tup_read + COALESCE(idx_tup_fetch, 0))::bigint FROM pg_stat_user_tables \
+          WHERE relid = 'webhooks'::regclass",
     )
     .fetch_one(pool)
     .await
@@ -228,6 +244,73 @@ async fn claim_and_record_do_not_read_the_history_or_the_backlog() {
     assert!(
         claimed < BACKLOG + BACKLOG / 2,
         "claiming 10 platform deliveries read {claimed} rows"
+    );
+
+    // The worker's claim: a few entries per webhook, and nothing for one that is at its cap.
+    let before = rows_read(&pool).await;
+    let claims = store
+        .claim_platform_due(100, 5, &[], Some(hook))
+        .await
+        .unwrap();
+    let claimed = rows_read(&pool).await - before;
+    assert_eq!(claims.len(), 5);
+    assert!(
+        claimed < 30,
+        "claiming 5 of one webhook read {claimed} rows"
+    );
+    let before = rows_read(&pool).await;
+    assert!(store
+        .claim_platform_due(100, 5, &[(hook, 5)], Some(hook))
+        .await
+        .unwrap()
+        .is_empty());
+    let full = rows_read(&pool).await - before;
+    assert!(full < 5, "a webhook at its cap cost {full} rows");
+
+    // The webhook with the fewest in flight goes first, whatever waits longest.
+    let newer = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO webhooks (id, url, secret, events, enabled, created_by) \
+         VALUES ($1, 'https://hooks.example.invalid/newer', 'test-secret', '[]', TRUE, $1)",
+    )
+    .bind(newer)
+    .execute(&pool)
+    .await
+    .unwrap();
+    deliveries(&pool, newer, "pending", "1 minute", 3).await;
+    let claims = store
+        .claim_platform_due(3, 25, &[(hook, 2)], None)
+        .await
+        .unwrap();
+    let of_newer = claims.iter().filter(|c| c.webhook_id == newer).count();
+    assert_eq!(
+        (claims.len(), of_newer),
+        (3, 2),
+        "turns: 1, 2 newer; 3 both"
+    );
+
+    // Organizations' webhooks, however many, are not read to find the platform's.
+    sqlx::query(
+        "INSERT INTO webhooks (url, secret, events, enabled, created_by, organization_id) \
+         SELECT 'https://hooks.example.invalid/org', 'test-secret', '[]', TRUE, $1, $1 \
+           FROM generate_series(1, $2)",
+    )
+    .bind(org)
+    .bind(ORG_HOOKS)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("VACUUM ANALYZE webhooks")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let before = webhooks_read(&pool).await;
+    let claims = store.claim_platform_due(5, 5, &[], None).await.unwrap();
+    let read = webhooks_read(&pool).await - before;
+    assert_eq!(claims.len(), 5);
+    assert!(
+        read < 50,
+        "a platform claim read {read} webhooks beside {ORG_HOOKS} of organizations"
     );
 
     sqlx::query("DELETE FROM webhooks")

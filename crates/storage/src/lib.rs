@@ -164,6 +164,8 @@ pub struct Storage {
     /// Held here, not in `AuditStore`, because stores are built per call from the pool.
     /// Default: `DbHookDispatcher`, which queues deliveries in `webhook_deliveries`.
     hooks: Arc<dyn HookDispatcher>,
+    /// Notified when a webhook delivery is queued (see `WebhookStore::queued_signal`).
+    webhook_queued: Arc<tokio::sync::Notify>,
     /// Master keys for secrets at rest. Stores wrap on write and unwrap on read with it, so
     /// nothing above the store boundary sees ciphertext. Default: disabled (values pass
     /// through); `main` and the test harness install the real one with
@@ -196,8 +198,10 @@ impl Storage {
             .map_err(|e| Error::Storage(format!("Failed to run migrations: {}", e)))?;
 
         tracing::info!("Database migrations applied successfully");
+        let webhook_queued = Arc::default();
         Ok(Self {
-            hooks: DbHookDispatcher::shared(pool.clone()),
+            hooks: DbHookDispatcher::shared_signalling(pool.clone(), Arc::clone(&webhook_queued)),
+            webhook_queued,
             pool,
             sign_in_experience_cache: Default::default(),
             secrets: Arc::new(SecretBox::disabled()),
@@ -212,8 +216,10 @@ impl Storage {
         let pool = pool_options(pool_config)
             .connect_lazy(database_url)
             .map_err(|e| Error::Storage(format!("Invalid database url: {}", e)))?;
+        let webhook_queued = Arc::default();
         Ok(Self {
-            hooks: DbHookDispatcher::shared(pool.clone()),
+            hooks: DbHookDispatcher::shared_signalling(pool.clone(), Arc::clone(&webhook_queued)),
+            webhook_queued,
             pool,
             sign_in_experience_cache: Default::default(),
             secrets: Arc::new(SecretBox::disabled()),
@@ -444,6 +450,7 @@ impl Storage {
     }
     pub fn webhooks(&self) -> WebhookStore {
         WebhookStore::new(self.pool.clone(), Arc::clone(&self.secrets))
+            .with_queued_signal(Arc::clone(&self.webhook_queued))
     }
     pub fn passkeys(&self) -> PasskeyStore {
         PasskeyStore::new(self.pool.clone())

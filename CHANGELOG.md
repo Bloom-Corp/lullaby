@@ -312,6 +312,13 @@ Webhooks headers) are planned to go through one before 1.0 (`ROADMAP.md`).
 
 ### Fixed
 
+- One webhook receiver that does not answer no longer holds up all the others. The worker claimed 25 deliveries and
+  waited for all of them, so a single hung platform webhook cut every other one to about 1.5 deliveries a second.
+  Attempts now run independently: up to 25 in flight for one platform webhook (100 in all), and one for each
+  organization webhook (50 in all). Organization webhooks were paced at one delivery each per 2 seconds and 5 a second
+  for the deployment; the next is now sent when the one before is recorded. A queued event is sent at once instead of
+  at the next 2-second poll. Receivers may see requests arrive sooner and closer together. Migration `012`
+  adds a small index on `webhooks`, so finding the platform's webhooks does not read every organization's.
 - Delivering organization webhooks no longer reads the delivery history. After a burst of events (a directory sync, a
   bulk import) on top of a large history, one claim could take from tens of seconds to many minutes, and no webhook, the
   platform's included, was delivered meanwhile. Recording a result is now a primary-key update; before, it could read

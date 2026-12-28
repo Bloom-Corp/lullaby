@@ -606,6 +606,34 @@ async fn a_replay_rebuilds_the_payload_with_the_hooks_current_include_pii() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_webhook_in_flight_takes_none_of_the_claim_room() {
+    let Some(url) = test_url() else { return };
+    let _serial = SERIAL.lock().await;
+    let mut env = Env::new(&url).await;
+    let org = env.org(None).await;
+    let busy = env.org_hook(org, &ALL_ORG_EVENTS, false).await;
+    env.due_delivery(org, busy).await;
+    env.due_delivery(org, busy).await;
+    let store = env.store();
+    let first = store.claim_organization_due(1, Some(busy)).await.unwrap();
+    assert_eq!(first.len(), 1);
+    // Its second delivery waits, older than anything queued after it, and the webhook is not
+    // offered again while the first is out: it takes no room from another webhook.
+    let other = env.org_hook(org, &ALL_ORG_EVENTS, false).await;
+    env.due_delivery(org, other).await;
+    let mine: Vec<Uuid> = store
+        .claim_organization_due(1000, None)
+        .await
+        .unwrap()
+        .iter()
+        .map(|c| c.webhook_id)
+        .collect();
+    assert!(!mine.contains(&busy));
+    assert!(mine.contains(&other));
+    env.cleanup().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_claim_takes_platform_first_and_at_most_ten_organization_deliveries() {
     let Some(url) = test_url() else { return };
     let _serial = SERIAL.lock().await;

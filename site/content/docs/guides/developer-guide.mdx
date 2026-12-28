@@ -374,8 +374,10 @@ Rules:
   not followed.
 - **Limits.** Five webhooks per organization (`409 webhook_limit_reached`) and 20 creates, tests and
   replays an hour per organization (`429 rate_limited`).
-- **Delivery.** One delivery in flight per hook, and a worker pass serves platform hooks first and
-  at most ten organization deliveries. Retries are 1 minute, 5 minutes, 30 minutes, 2 hours,
+- **Delivery.** One delivery in flight per hook: the next is sent when the one before is recorded,
+  and each instance has at most 50 organization deliveries in flight
+  ([Webhooks](../clients/webhooks.mdx#delivery)). A `test` while another delivery of the hook is in flight answers
+  `pending`, and is sent after the deliveries waiting before it. Retries are 1 minute, 5 minutes, 30 minutes, 2 hours,
   6 hours and 24 hours. After **50 failed deliveries in a row** Lullaby suspends the hook
   (`suspended_by: "system"`) and e-mails the organization's owners; a platform administrator
   suspending a hook is the same state. A suspension is not the organization's to clear: nothing in

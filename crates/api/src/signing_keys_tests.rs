@@ -6,7 +6,8 @@
 //! surfaces that exist before and after the commit: the committed fixture PEM and
 //! `RsaKeyPair::from_pem`.
 
-use axum::http::{Method, StatusCode};
+use axum::body::Body;
+use axum::http::{Method, Request, StatusCode};
 use base64::Engine;
 use lullaby_common::SecretBox;
 use lullaby_core::keys::{boot_signing_keys, resolve_seed, BootParams, BootSource};
@@ -17,7 +18,9 @@ use lullaby_storage::Storage;
 use sqlx::PgPool;
 use std::sync::Arc;
 
-use crate::test_support::{app_for, request, test_database_url, test_state, TEST_SECRET_KEYS};
+use crate::test_support::{
+    app_for, request, send, test_database_url, test_state, TEST_SECRET_KEYS,
+};
 
 /// A test-only RSA key (2048-bit PKCS#8), never used anywhere else.
 pub(crate) const SEED_PEM: &str = include_str!("testdata/wave4_seed_key.pem");
@@ -469,26 +472,44 @@ fn header_of<'a>(res: &'a crate::test_support::TestResponse, name: &str) -> Opti
     res.headers.get(name).and_then(|v| v.to_str().ok())
 }
 
-/// The JWKS may be cached for a minute (verifiers poll it); every other response keeps the
-/// no-store headers.
+/// The JWKS and the two discovery documents may be cached for a minute (verifiers fetch them
+/// often); every other API response keeps the no-store headers.
 #[tokio::test]
-async fn jwks_is_cacheable_for_a_minute_and_other_routes_are_not() {
+async fn jwks_and_discovery_are_cacheable_for_a_minute_and_other_routes_are_not() {
     let app = app_for(test_state().await).await;
-    let res = request(&app, Method::GET, "/.well-known/jwks.json").await;
-    assert_eq!(res.status, StatusCode::OK);
-    assert_eq!(header_of(&res, "cache-control"), Some("public, max-age=60"));
-    assert_eq!(
-        header_of(&res, "pragma"),
-        None,
-        "no Pragma: no-cache on a cacheable answer"
-    );
-    for uri in ["/.well-known/openid-configuration", "/health"] {
-        let res = request(&app, Method::GET, uri).await;
-        assert_eq!(
-            header_of(&res, "cache-control"),
-            Some("no-store, no-cache, must-revalidate, private"),
-            "{uri}"
-        );
-        assert_eq!(header_of(&res, "pragma"), Some("no-cache"), "{uri}");
+    for uri in [
+        "/.well-known/jwks.json",
+        "/.well-known/openid-configuration",
+        "/.well-known/oauth-authorization-server",
+    ] {
+        for method in [Method::GET, Method::HEAD] {
+            let res = request(&app, method.clone(), uri).await;
+            assert_eq!(res.status, StatusCode::OK, "{method} {uri}");
+            assert_eq!(
+                header_of(&res, "cache-control"),
+                Some("public, max-age=60"),
+                "{method} {uri}"
+            );
+            assert_eq!(
+                header_of(&res, "pragma"),
+                None,
+                "no Pragma: no-cache on a cacheable answer ({method} {uri})"
+            );
+        }
+        // A shared cache keys on the address: the answer must not follow the request's headers.
+        let plain = request(&app, Method::GET, uri).await.json();
+        let forged = Request::get(uri)
+            .header("host", "other.example")
+            .header("x-forwarded-host", "other.example")
+            .header("x-forwarded-proto", "http")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(send(&app, forged).await.json(), plain, "{uri}");
     }
+    let res = request(&app, Method::GET, "/health").await;
+    assert_eq!(
+        header_of(&res, "cache-control"),
+        Some("no-store, no-cache, must-revalidate, private")
+    );
+    assert_eq!(header_of(&res, "pragma"), Some("no-cache"));
 }

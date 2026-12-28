@@ -85,9 +85,9 @@ pub async fn security_headers_middleware(request: Request, next: Next) -> Respon
         HeaderValue::from_static("camera=(), microphone=(), geolocation=(), payment=(), usb=()"),
     );
 
-    // Prevent caching of auth responses, except one that deliberately says `public` (the JWKS:
-    // verifiers poll it, and the keys in it change on a 30-minute schedule). No handler sets any
-    // other value, and a `no-store` of its own is overwritten here as before.
+    // Prevent caching of auth responses, except one that deliberately says `public` (the JWKS and
+    // the discovery documents, which verifiers fetch often and which hold nothing private). No
+    // handler sets any other value, and a `no-store` of its own is overwritten here as before.
     let cacheable = headers
         .get(HeaderName::from_static("cache-control"))
         .is_some_and(|v| v.as_bytes().starts_with(b"public"));

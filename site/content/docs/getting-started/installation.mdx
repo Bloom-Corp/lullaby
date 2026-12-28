@@ -74,6 +74,20 @@ separate migration step.
 | `lullaby grant-owner <email>` | Makes the account with this verified address a console Owner, then exits (the first Owner of a new deployment). Reads the same configuration as the server, from any directory |
 | `lullaby --healthcheck` | Calls `GET /health` on `127.0.0.1:$PORT` and exits 0 on `200` |
 
+## Static files and caching
+
+The server serves the built web app from its static directory, and says how each file may be cached. A proxy or CDN in
+front of it should keep these headers.
+
+| Path | `Cache-Control` |
+| --- | --- |
+| `/assets/*`, `/fonts/*` | `public, max-age=31536000, immutable`. The names hold a content hash. A missing file is a `404` that is not cached. |
+| Other files (`/favicon.svg`, `/docs.js`, `/docs.css`) | `public, no-cache`: kept, and checked with the server before each use |
+| Pages of the web app and other HTML | `no-store` |
+
+Keep only content-hashed files in `assets/` and `fonts/`: a file replaced under the same name stays in browsers for a
+year. Static files are not offered cross-origin (no `Access-Control-Allow-Origin`, whatever `[cors]` allows).
+
 ## Health and metrics
 
 - `GET /health`: `200` when the process answers (liveness).

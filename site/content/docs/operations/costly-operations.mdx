@@ -62,12 +62,12 @@ These run for someone who isn't signed in, so they're where an attacker spends l
 
 ## Background work
 
-Background jobs run outside any request, so their cost never reaches a client's timeout. Each one takes a bounded batch
-per pass.
+Background jobs run outside any request, so their cost never reaches a client's timeout. Each one takes a bounded
+amount of work at a time.
 
 | Job | Schedule | Batch | Outbound timeout |
 |---|---|---|---|
-| Webhook delivery | Every 2 s, at once again while batches come back full | 25 deliveries, 10 per organization per pass | 10 s per attempt; 7 attempts over about 33 hours; a hook is suspended after 50 failures in a row |
+| Webhook delivery | When a delivery is queued on the instance, when an attempt is recorded, and every 2 s | In flight per instance: 100 to platform webhooks (25 to one) and 50 to organization webhooks (one to each) | 10 s per attempt; 7 attempts over about 33 hours; a hook is suspended after 50 failures in a row |
 | Log streams | Every 2 s | 100 events | 10 s |
 | SCIM group recompute | Every 10 s, and once a day | 100 | — |
 | Retention | Every `retention.cleanup_interval_hours` (default 24) | 200 erasures, 5,000 pruned rows | — |

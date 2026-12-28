@@ -1016,7 +1016,7 @@ async fn main() -> anyhow::Result<()> {
     .with_graceful_shutdown(shutdown_signal())
     .await;
 
-    // Let the webhook worker finish the pass in progress (at most one attempt timeout).
+    // Let the webhook worker finish the attempts in flight (at most one attempt timeout).
     let _ = webhook_shutdown_tx.send(true);
     if tokio::time::timeout(std::time::Duration::from_secs(15), webhook_worker)
         .await

@@ -182,6 +182,8 @@ SELECT indexrelid::regclass FROM pg_index
  WHERE indrelid = 'webhook_deliveries'::regclass AND NOT indisvalid;
 ```
 
+Migration `012` adds a small index on `webhooks` (not the deliveries); it builds in moments.
+
 **Before you deploy.** Search your apps and gateways for the old codes and bodies above, update the readers, and test a
 locked-out account, a wrong code and an unauthenticated request against a staging deployment.
 

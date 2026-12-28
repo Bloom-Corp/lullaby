@@ -5,8 +5,8 @@
 //! The default dispatcher, [`DbHookDispatcher`], writes one `pending` row into
 //! `webhook_deliveries` for every enabled subscription that selects the event. Delivery is
 //! somebody else's job: the worker in `lullaby-core` claims due rows with
-//! [`WebhookStore::claim_due`], makes the HTTP call and reports back with
-//! [`WebhookStore::record_attempt`].
+//! [`WebhookStore::claim_platform_due`] and [`WebhookStore::claim_organization_due`], makes the
+//! HTTP call and reports back with [`WebhookStore::record_attempt`].
 //!
 //! Known limit: the delivery rows are written after the audit transaction commits (a webhook
 //! must not announce a change that rolled back), so a crash between the two loses that
@@ -25,6 +25,7 @@ use lullaby_common::webhook::{
 use lullaby_common::{Error, Result, SecretBox, WebhookConfig};
 use serde::Serialize;
 use sqlx::PgPool;
+use tokio::sync::Notify;
 
 use crate::secrets::{aad_webhook_secret, crypto_err};
 use uuid::Uuid;
@@ -37,8 +38,8 @@ pub const CLAIM_LEASE_SECS: f64 = 120.0;
 pub const MAX_ORG_HOOKS: i64 = 5;
 /// Failed deliveries in a row after which the worker suspends an organization's webhook.
 pub const AUTO_SUSPEND_AFTER: i32 = 50;
-/// Deliveries of organizations' webhooks one worker pass takes, after every platform delivery
-/// that is due.
+/// Deliveries of organizations' webhooks one [`WebhookStore::claim_due`] takes, after every
+/// platform delivery that is due.
 pub const ORG_DELIVERIES_PER_PASS: i64 = 10;
 /// `suspended_by` of a suspension the worker made.
 pub const SUSPENDED_BY_SYSTEM: &str = "system";
@@ -77,6 +78,13 @@ impl DbHookDispatcher {
 
     pub fn shared(pool: PgPool) -> Arc<dyn HookDispatcher> {
         Arc::new(Self::new(pool))
+    }
+
+    /// [`Self::shared`] that notifies `queued` when it queued something.
+    pub(crate) fn shared_signalling(pool: PgPool, queued: Arc<Notify>) -> Arc<dyn HookDispatcher> {
+        let mut dispatcher = Self::new(pool);
+        dispatcher.store = dispatcher.store.with_queued_signal(queued);
+        Arc::new(dispatcher)
     }
 }
 
@@ -326,6 +334,8 @@ pub fn clean_response_body(bytes: &[u8]) -> String {
 pub struct WebhookStore {
     pool: PgPool,
     secrets: Arc<SecretBox>,
+    /// Told when a delivery this store queued is waiting (see [`Self::queued_signal`]).
+    queued: Arc<Notify>,
 }
 
 const HOOK_COLUMNS: &str = "id, url, events, include_pii, enabled, description, created_at, \
@@ -336,7 +346,25 @@ const DELIVERY_COLUMNS: &str = "id, webhook_id, event_type, status, attempts, st
 
 impl WebhookStore {
     pub fn new(pool: PgPool, secrets: Arc<SecretBox>) -> Self {
-        Self { pool, secrets }
+        Self {
+            pool,
+            secrets,
+            queued: Arc::default(),
+        }
+    }
+
+    /// Share the signal that says a delivery was queued: [`crate::Storage`] gives every store
+    /// and its dispatcher the same one.
+    pub(crate) fn with_queued_signal(mut self, queued: Arc<Notify>) -> Self {
+        self.queued = queued;
+        self
+    }
+
+    /// Notified after an event's deliveries or a replay were queued through this process, so
+    /// the worker sends them at once. Deliveries queued by another instance, retries and `Test`
+    /// deliveries (which the request that queued them sends itself) do not notify.
+    pub fn queued_signal(&self) -> Arc<Notify> {
+        Arc::clone(&self.queued)
     }
 
     /// Decrypt the signing secret of webhook `webhook_id` as read from the column.
@@ -742,6 +770,7 @@ impl WebhookStore {
         .execute(&self.pool)
         .await
         .map_err(ctx)?;
+        self.queued.notify_one();
         Ok(ReplayOrgDelivery::Queued(id))
     }
 
@@ -888,6 +917,9 @@ impl WebhookStore {
                 }
             }
         }
+        if queued > 0 {
+            self.queued.notify_one();
+        }
         Ok(queued)
     }
 
@@ -955,35 +987,69 @@ impl WebhookStore {
         .fetch_optional(&self.pool)
         .await
         .map_err(Self::err("replay webhook delivery"))?;
+        if row.is_some() {
+            self.queued.notify_one();
+        }
         Ok(row.map(|(id,)| id))
     }
 
     // ---- worker side ----
 
     /// Take up to `limit` due deliveries of enabled, unsuspended webhooks (`only`: of one
-    /// webhook).
-    ///
-    /// Platform deliveries first. Then, with what is left of `limit`, at most
-    /// [`ORG_DELIVERIES_PER_PASS`] deliveries of organizations' webhooks, one per webhook and none
-    /// for a webhook that already has one in flight, so one organization's slow or dead endpoint
-    /// cannot use up the pass. A delivery of a webhook whose organization is no longer `active`
-    /// is failed (`organization_inactive`) instead.
-    ///
-    /// One statement selects the platform rows `FOR UPDATE SKIP LOCKED` and moves their
-    /// `next_attempt_at` forward by [`CLAIM_LEASE_SECS`], so concurrent workers get disjoint
-    /// sets and a worker that dies gives its rows back when the lease runs out. The caller
-    /// must answer each with [`WebhookStore::record_attempt`].
+    /// webhook), as one pass: [`Self::fail_inactive_organization_deliveries`], then platform
+    /// deliveries ([`Self::claim_platform_due`], no cap per webhook), then, with what is left of
+    /// `limit`, at most [`ORG_DELIVERIES_PER_PASS`] deliveries of organizations' webhooks
+    /// ([`Self::claim_organization_due`]). The worker calls those itself, with its own limits; only
+    /// tests claim through this. The caller must answer each with
+    /// [`WebhookStore::record_attempt`].
     pub async fn claim_due(&self, limit: i64, only: Option<Uuid>) -> Result<Vec<ClaimedDelivery>> {
         self.fail_inactive_organization_deliveries(only).await?;
+        let mut claims = self.claim_platform_due(limit, limit, &[], only).await?;
+        let org_room = (limit - i64::try_from(claims.len()).unwrap_or(limit))
+            .clamp(0, ORG_DELIVERIES_PER_PASS);
+        if org_room > 0 {
+            claims.extend(self.claim_organization_due(org_room, only).await?);
+        }
+        Ok(claims)
+    }
+
+    /// Take up to `limit` due deliveries of platform webhooks, at most `per_hook` in flight for
+    /// one webhook. `in_flight` is what the caller still has in flight, by webhook.
+    ///
+    /// The webhook with the fewest in flight goes first, then the oldest delivery, so a receiver
+    /// that does not answer cannot hold every slot while another webhook waits. Each webhook
+    /// costs at most as many index entries as it may still take (and no more than `limit`),
+    /// whatever its backlog (`next_attempt_at > '-infinity'` picks the index of migration 010).
+    ///
+    /// One statement selects the rows `FOR UPDATE SKIP LOCKED` and moves their
+    /// `next_attempt_at` forward by [`CLAIM_LEASE_SECS`], so concurrent workers get disjoint
+    /// sets and a worker that dies gives its rows back when the lease runs out.
+    pub async fn claim_platform_due(
+        &self,
+        limit: i64,
+        per_hook: i64,
+        in_flight: &[(Uuid, i64)],
+        only: Option<Uuid>,
+    ) -> Result<Vec<ClaimedDelivery>> {
+        let (busy_hooks, busy): (Vec<Uuid>, Vec<i64>) = in_flight.iter().copied().unzip();
         let rows = sqlx::query_as::<_, ClaimRow>(
-            "WITH due AS ( \
-                 SELECT d.id FROM webhook_deliveries d \
-                 JOIN webhooks w ON w.id = d.webhook_id \
-                 WHERE d.status = 'pending' AND d.next_attempt_at <= NOW() AND w.enabled \
-                   AND w.organization_id IS NULL AND w.suspended_at IS NULL \
-                   AND ($2::uuid IS NULL OR d.webhook_id = $2) \
-                 ORDER BY d.next_attempt_at, d.id LIMIT $1 \
-                 FOR UPDATE OF d SKIP LOCKED) \
+            "WITH hook AS ( \
+                 SELECT w.id, COALESCE(b.n, 0) AS busy FROM webhooks w \
+                 LEFT JOIN unnest($4::uuid[], $5::bigint[]) AS b(id, n) ON b.id = w.id \
+                 WHERE w.organization_id IS NULL AND w.enabled AND w.suspended_at IS NULL \
+                   AND ($2::uuid IS NULL OR w.id = $2)), \
+             due AS ( \
+                 SELECT c.id FROM ( \
+                     SELECT d.id, d.next_attempt_at, hook.busy + row_number() OVER \
+                                (PARTITION BY hook.id ORDER BY d.next_attempt_at, d.id) AS turn \
+                       FROM hook CROSS JOIN LATERAL ( \
+                           SELECT d.id, d.next_attempt_at FROM webhook_deliveries d \
+                            WHERE d.webhook_id = hook.id AND d.status = 'pending' \
+                              AND d.next_attempt_at <= NOW() AND d.next_attempt_at > '-infinity' \
+                            ORDER BY d.next_attempt_at, d.id \
+                            LIMIT GREATEST(LEAST($6 - hook.busy, $1), 0) \
+                            FOR UPDATE OF d SKIP LOCKED) d) c \
+                  ORDER BY c.turn, c.next_attempt_at, c.id LIMIT $1) \
              UPDATE webhook_deliveries d \
                 SET next_attempt_at = NOW() + make_interval(secs => $3) \
                FROM due, webhooks w \
@@ -994,19 +1060,20 @@ impl WebhookStore {
         .bind(limit)
         .bind(only)
         .bind(CLAIM_LEASE_SECS)
+        .bind(busy_hooks)
+        .bind(busy)
+        .bind(per_hook)
         .fetch_all(&self.pool)
         .await
         .map_err(Self::err("claim webhook deliveries"))?;
-        let mut rows = rows;
-        let org_room =
-            (limit - i64::try_from(rows.len()).unwrap_or(limit)).clamp(0, ORG_DELIVERIES_PER_PASS);
-        if org_room > 0 {
-            rows.extend(self.claim_organization_deliveries(org_room, only).await?);
-        }
-        // A row whose secret cannot be opened (key removed from SECRETS_MASTER_KEYS) keeps its
-        // lease and comes back after it runs out; it is logged, not sent unsigned.
-        Ok(rows
-            .into_iter()
+        Ok(self.opened(rows))
+    }
+
+    /// The claims of `rows`. A row whose secret cannot be opened (key removed from
+    /// SECRETS_MASTER_KEYS) keeps its lease and comes back after it runs out; it is logged, not
+    /// sent unsigned.
+    fn opened(&self, rows: Vec<ClaimRow>) -> Vec<ClaimedDelivery> {
+        rows.into_iter()
             .filter_map(|row| {
                 let (id, webhook_id) = (row.id, row.webhook_id);
                 match self.claimed(row) {
@@ -1017,27 +1084,29 @@ impl WebhookStore {
                     }
                 }
             })
-            .collect())
+            .collect()
     }
 
     /// Up to `room` due deliveries of organizations' webhooks, at most one per webhook and none for
-    /// a webhook with a delivery in flight (`leased_until` in the future), oldest first.
+    /// a webhook with a delivery in flight (`leased_until` in the future), oldest first. A
+    /// delivery of a webhook whose organization is not `active` is never taken.
     ///
     /// Two statements in one transaction. The first locks the webhook rows (`FOR UPDATE SKIP
-    /// LOCKED`, so two workers never take the same webhook), the second looks for the in-flight
-    /// delivery and takes the lease with a snapshot that is newer than the lock: a worker that
-    /// got the lock after another's commit sees that worker's lease.
+    /// LOCKED`, so two workers never take the same webhook), leaving out those in flight so they
+    /// take none of `room`; the second looks for the in-flight delivery again and takes the lease
+    /// with a snapshot that is newer than the lock: a worker that got the lock after another's
+    /// commit sees that worker's lease.
     ///
     /// Each webhook costs a few index entries, whatever its history and backlog: the oldest due
     /// row and the in-flight check each have a partial index (migration 010). The index of
     /// waiting rows is used only by a statement that says `next_attempt_at > '-infinity'`, true
-    /// of every time. That keeps the platform statements off it: with statistics that say
-    /// nothing is waiting, they would fetch and sort a webhook's whole backlog through it.
-    async fn claim_organization_deliveries(
+    /// of every time. That keeps other statements off it: with statistics that say nothing is
+    /// waiting, they would fetch and sort a webhook's whole backlog through it.
+    pub async fn claim_organization_due(
         &self,
         room: i64,
         only: Option<Uuid>,
-    ) -> Result<Vec<ClaimRow>> {
+    ) -> Result<Vec<ClaimedDelivery>> {
         let ctx = Self::errf("claim organization webhook deliveries");
         let mut tx = self.pool.begin().await.map_err(ctx)?;
         let hooks: Vec<Uuid> = sqlx::query_scalar(
@@ -1048,6 +1117,8 @@ impl WebhookStore {
                    AND EXISTS (SELECT 1 FROM webhook_deliveries d WHERE d.webhook_id = w.id \
                                 AND d.status = 'pending' AND d.next_attempt_at <= NOW() \
                                 AND d.next_attempt_at > '-infinity') \
+                   AND NOT EXISTS (SELECT 1 FROM webhook_deliveries x \
+                                    WHERE x.webhook_id = w.id AND x.leased_until > NOW()) \
                  ORDER BY (SELECT min(d.next_attempt_at) FROM webhook_deliveries d \
                             WHERE d.webhook_id = w.id AND d.status = 'pending' \
                               AND d.next_attempt_at > '-infinity'), w.id \
@@ -1086,12 +1157,12 @@ impl WebhookStore {
         .await
         .map_err(ctx)?;
         tx.commit().await.map_err(ctx)?;
-        Ok(rows)
+        Ok(self.opened(rows))
     }
 
     /// Fail the pending deliveries of organizations' webhooks whose organization is not `active`
     /// (archived or suspended): they are not sent, and say why.
-    async fn fail_inactive_organization_deliveries(&self, only: Option<Uuid>) -> Result<u64> {
+    pub async fn fail_inactive_organization_deliveries(&self, only: Option<Uuid>) -> Result<u64> {
         let res = sqlx::query(
             "UPDATE webhook_deliveries SET status = 'failed', last_error = 'organization_inactive', \
                  last_attempt_at = NOW(), next_attempt_at = NULL, leased_until = NULL \

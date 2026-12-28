@@ -3,7 +3,8 @@
 //! Hook events are queued by `lullaby-storage` (`DbHookDispatcher`, fired from
 //! `AuditStore::record_event`). This module makes the HTTP calls: [`WebhookService::run_worker`]
 //! claims due rows from `webhook_deliveries` (`FOR UPDATE SKIP LOCKED`, see
-//! `WebhookStore::claim_due`), POSTs the stored payload, and records the outcome. A 2xx answer
+//! `WebhookStore::claim_platform_due` and `claim_organization_due`), POSTs the stored payload, and
+//! records the outcome. A 2xx answer
 //! is `delivered`; anything else is retried after 1m, 5m, 30m, 2h, 6h and 24h (each +-20%
 //! jitter) and marked `failed` after the seventh failed attempt.
 //!
@@ -30,6 +31,7 @@
 //! ships; switch to the `webhook-*` headers. (The body is the v2 payload, not the old
 //! `{id, event, timestamp, attempt, data}` envelope.)
 
+use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, OnceLock};
@@ -46,7 +48,9 @@ use lullaby_storage::webhooks::{
 use lullaby_storage::Storage;
 use rand::{rngs::OsRng, RngCore};
 use sha2::Sha256;
-use tokio::sync::watch;
+use tokio::sync::{watch, Semaphore};
+use tokio::task::{Id, JoinError, JoinSet};
+use tokio::time::Instant;
 use tracing::{error, info, warn};
 use uuid::Uuid;
 
@@ -54,10 +58,35 @@ type HmacSha256 = Hmac<Sha256>;
 
 /// Prefix of generated secrets, as in the Standard Webhooks libraries.
 pub const SECRET_PREFIX: &str = "whsec_";
-/// How often the worker looks for due deliveries.
+/// How often the worker looks for due deliveries when nothing tells it to: retries, and
+/// deliveries queued by another instance.
 pub const POLL_INTERVAL: Duration = Duration::from_secs(2);
-/// Deliveries claimed per worker pass (and attempted concurrently).
-pub const BATCH_SIZE: i64 = 25;
+/// Platform deliveries one worker has in flight, over all webhooks.
+pub const PLATFORM_IN_FLIGHT: usize = 100;
+/// Platform deliveries one worker has in flight for one webhook.
+pub const PLATFORM_IN_FLIGHT_PER_HOOK: usize = 25;
+/// Organization deliveries one worker has in flight (one per webhook, across all workers).
+pub const ORG_IN_FLIGHT: usize = 50;
+/// Outcomes a worker writes at once, so deliveries never take the whole database pool.
+const RECORDS_AT_ONCE: usize = 8;
+/// The least time between the starts of two claims, so that attempts finishing together share one.
+const CLAIM_GAP: Duration = Duration::from_millis(1);
+/// What an organization claim may cost before [`claim_gap`] spaces the next one.
+const CHEAP_CLAIM: Duration = Duration::from_millis(2);
+/// The most [`claim_gap`] asks for.
+const MAX_CLAIM_GAP: Duration = Duration::from_millis(20);
+
+/// How long after the start of an organization claim that took `took` the next may start. That
+/// claim looks at every organization webhook and runs after each recorded organization attempt, so
+/// with very many webhooks it is spaced by four times what it costs beyond [`CHEAP_CLAIM`], which
+/// bounds the database time it takes. A cheap claim is not delayed, nor is one that is slow because
+/// the database is far away: the gap never exceeds [`MAX_CLAIM_GAP`]. The platform claim is not
+/// paced by it.
+fn claim_gap(took: Duration) -> Duration {
+    took.saturating_sub(CHEAP_CLAIM)
+        .saturating_mul(4)
+        .clamp(CLAIM_GAP, MAX_CLAIM_GAP)
+}
 
 /// Host of a webhook URL for logging. The path and query can carry secrets
 /// (Slack-style tokens), so they are never logged.
@@ -216,6 +245,87 @@ pub fn validate_webhook_url_in(
 /// `(organization_id, webhook_id)`. The API crate installs the owner alert.
 pub type SuspendedHandler =
     Arc<dyn Fn(Uuid, Uuid) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
+
+/// The lanes the worker has a reason to claim for: platform and organization webhooks.
+#[derive(Default, Clone, Copy)]
+struct Look {
+    platform: bool,
+    organization: bool,
+}
+
+impl Look {
+    const ALL: Self = Self {
+        platform: true,
+        organization: true,
+    };
+
+    fn any(self) -> bool {
+        self.platform || self.organization
+    }
+}
+
+/// The attempts a worker is running, and the slots they hold.
+#[derive(Default)]
+struct InFlight {
+    set: JoinSet<DeliveryState>,
+    /// The webhook of each platform attempt; `None` for an organization's.
+    tasks: HashMap<Id, Option<Uuid>>,
+    platform: usize,
+    per_hook: HashMap<Uuid, i64>,
+    organization: usize,
+    look: Look,
+}
+
+impl InFlight {
+    fn start(
+        &mut self,
+        service: &Arc<WebhookService>,
+        storage: &Arc<Storage>,
+        records: &Arc<Semaphore>,
+        claim: ClaimedDelivery,
+    ) {
+        let hook = claim.organization_id.is_none().then_some(claim.webhook_id);
+        match hook {
+            Some(hook) => {
+                self.platform += 1;
+                *self.per_hook.entry(hook).or_default() += 1;
+            }
+            None => self.organization += 1,
+        }
+        let attempt =
+            Arc::clone(service).deliver(Arc::clone(storage), claim, Some(Arc::clone(records)));
+        self.tasks.insert(self.set.spawn(attempt).id(), hook);
+    }
+
+    /// Give back the slot of a finished attempt, also of one that panicked (its row comes back
+    /// when its lease runs out), and look for more work in its lane.
+    fn settle(&mut self, done: std::result::Result<(Id, DeliveryState), JoinError>) {
+        let id = match done {
+            Ok((id, _)) => id,
+            Err(e) => {
+                error!(error = %e, "Webhook attempt task failed");
+                e.id()
+            }
+        };
+        match self.tasks.remove(&id) {
+            Some(Some(hook)) => {
+                self.platform -= 1;
+                if let Some(n) = self.per_hook.get_mut(&hook) {
+                    *n -= 1;
+                    if *n <= 0 {
+                        self.per_hook.remove(&hook);
+                    }
+                }
+                self.look.platform = true;
+            }
+            Some(None) => {
+                self.organization -= 1;
+                self.look.organization = true;
+            }
+            None => {}
+        }
+    }
+}
 
 /// Sends queued webhook deliveries.
 ///
@@ -399,68 +509,72 @@ impl WebhookService {
         }
     }
 
-    /// Attempt and record every claim, concurrently. Returns the state each ended in.
-    async fn process(
-        self: &Arc<Self>,
-        storage: &Arc<Storage>,
-        claims: Vec<ClaimedDelivery>,
-    ) -> Vec<DeliveryState> {
-        let mut set = tokio::task::JoinSet::new();
-        for claim in claims {
-            let svc = Arc::clone(self);
-            let storage = Arc::clone(storage);
-            set.spawn(async move {
-                let outcome = svc.attempt(&claim).await;
-                match storage.webhooks().record_attempt(&claim, &outcome).await {
-                    Ok(state) => {
-                        match &state {
-                            DeliveryState::Delivered => info!(
-                                webhook_id = %claim.webhook_id,
-                                delivery_id = %claim.id,
-                                event = %claim.event_type,
-                                "Webhook delivered"
-                            ),
-                            DeliveryState::Failed => error!(
-                                webhook_id = %claim.webhook_id,
-                                delivery_id = %claim.id,
-                                event = %claim.event_type,
-                                "Webhook delivery failed for good"
-                            ),
-                            DeliveryState::FailedAndSuspended {
-                                organization_id,
-                                webhook_id,
-                            } => {
-                                error!(
-                                    webhook_id = %webhook_id,
-                                    organization_id = %organization_id,
-                                    "Organization webhook suspended after repeated failures"
-                                );
-                                if let Some(handler) = svc.on_suspended.get() {
-                                    handler(*organization_id, *webhook_id).await;
-                                }
-                            }
-                            _ => {}
+    /// Attempt one claim and record how it went. `records` bounds the outcomes written at once.
+    async fn deliver(
+        self: Arc<Self>,
+        storage: Arc<Storage>,
+        claim: ClaimedDelivery,
+        records: Option<Arc<Semaphore>>,
+    ) -> DeliveryState {
+        let outcome = self.attempt(&claim).await;
+        // The semaphore is never closed, so this waits and does not fail.
+        let permit = match &records {
+            Some(records) => records.acquire().await.ok(),
+            None => None,
+        };
+        let recorded = storage.webhooks().record_attempt(&claim, &outcome).await;
+        drop(permit);
+        match recorded {
+            Ok(state) => {
+                match &state {
+                    DeliveryState::Delivered => info!(
+                        webhook_id = %claim.webhook_id,
+                        delivery_id = %claim.id,
+                        event = %claim.event_type,
+                        "Webhook delivered"
+                    ),
+                    DeliveryState::Failed => error!(
+                        webhook_id = %claim.webhook_id,
+                        delivery_id = %claim.id,
+                        event = %claim.event_type,
+                        "Webhook delivery failed for good"
+                    ),
+                    DeliveryState::FailedAndSuspended {
+                        organization_id,
+                        webhook_id,
+                    } => {
+                        error!(
+                            webhook_id = %webhook_id,
+                            organization_id = %organization_id,
+                            "Organization webhook suspended after repeated failures"
+                        );
+                        if let Some(handler) = self.on_suspended.get() {
+                            handler(*organization_id, *webhook_id).await;
                         }
-                        state
                     }
-                    Err(e) => {
-                        error!(delivery_id = %claim.id, error = %e, "Could not record webhook attempt");
-                        DeliveryState::Stale
-                    }
+                    _ => {}
                 }
-            });
-        }
-        let mut states = Vec::new();
-        while let Some(joined) = set.join_next().await {
-            if let Ok(state) = joined {
-                states.push(state);
+                state
+            }
+            Err(e) => {
+                error!(delivery_id = %claim.id, error = %e, "Could not record webhook attempt");
+                DeliveryState::Stale
             }
         }
-        states
+    }
+
+    /// Attempt and record every claim, concurrently, and wait for all of them.
+    async fn process(self: &Arc<Self>, storage: &Arc<Storage>, claims: Vec<ClaimedDelivery>) {
+        let mut set = JoinSet::new();
+        for claim in claims {
+            set.spawn(Arc::clone(self).deliver(Arc::clone(storage), claim, None));
+        }
+        while set.join_next().await.is_some() {}
     }
 
     /// One worker pass: claim up to `limit` due deliveries (`only`: of one webhook) and
-    /// attempt them. Returns how many were attempted.
+    /// attempt them. Returns how many were attempted. For tests: the server runs
+    /// [`WebhookService::run_worker`].
     pub async fn deliver_due(
         self: &Arc<Self>,
         storage: &Arc<Storage>,
@@ -496,9 +610,16 @@ impl WebhookService {
             .await
     }
 
-    /// The delivery worker: every [`POLL_INTERVAL`] take due deliveries until none are left,
-    /// until `shutdown` turns true. The pass in progress finishes first (at most one attempt
-    /// timeout), so no attempt is abandoned half-recorded.
+    /// The delivery worker, until `shutdown` turns true (or its sender is gone).
+    ///
+    /// Attempts run independently: a receiver that does not answer holds only its own slots. An
+    /// attempt that ends frees its slot at once; an organization's webhook gets its next delivery
+    /// when the one before is recorded. New work is looked for when a delivery is queued through
+    /// this process, and every [`POLL_INTERVAL`]. After a database error nothing is claimed until
+    /// the next poll.
+    ///
+    /// On shutdown nothing more is claimed, and the attempts in flight finish (at most one attempt
+    /// timeout), so none is abandoned half-recorded.
     pub async fn run_worker(
         self: Arc<Self>,
         storage: Arc<Storage>,
@@ -516,26 +637,115 @@ impl WebhookService {
         only: Option<Uuid>,
     ) {
         info!("Webhook delivery worker started");
-        loop {
-            if *shutdown.borrow() {
-                break;
+        let queued = storage.webhooks().queued_signal();
+        let records = Arc::new(Semaphore::new(RECORDS_AT_ONCE));
+        let mut flight = InFlight::default();
+        let mut next_poll = Instant::now();
+        let mut next_claim = next_poll;
+        let mut next_organization_claim = next_poll;
+        let mut database_failed = false;
+        while !*shutdown.borrow() {
+            if Instant::now() >= next_poll {
+                next_poll = Instant::now() + POLL_INTERVAL;
+                flight.look = Look::ALL;
+                database_failed = false;
+                if let Err(e) = storage
+                    .webhooks()
+                    .fail_inactive_organization_deliveries(only)
+                    .await
+                {
+                    error!(error = %e, "Webhook worker pass failed");
+                    database_failed = true;
+                }
             }
-            loop {
-                match self.deliver_due(&storage, BATCH_SIZE, only).await {
-                    Ok(n) if n as i64 >= BATCH_SIZE && !*shutdown.borrow() => continue,
-                    Ok(_) => break,
-                    Err(e) => {
-                        error!(error = %e, "Webhook worker pass failed");
-                        break;
-                    }
+            while let Some(done) = flight.set.try_join_next_with_id() {
+                flight.settle(done);
+            }
+            let now = Instant::now();
+            let due = Look {
+                platform: flight.look.platform,
+                organization: flight.look.organization && now >= next_organization_claim,
+            };
+            if !database_failed && due.any() && now >= next_claim {
+                next_claim = now + CLAIM_GAP;
+                flight.look.platform = false;
+                flight.look.organization &= !due.organization;
+                if let Err(e) = self
+                    .claim_into(
+                        &storage,
+                        &records,
+                        &mut flight,
+                        due,
+                        &mut next_organization_claim,
+                        only,
+                    )
+                    .await
+                {
+                    error!(error = %e, "Webhook worker pass failed");
+                    database_failed = true;
+                }
+            }
+            let mut wake = next_poll;
+            if !database_failed {
+                if flight.look.platform {
+                    wake = wake.min(next_claim);
+                }
+                if flight.look.organization {
+                    wake = wake.min(next_claim.max(next_organization_claim));
                 }
             }
             tokio::select! {
-                _ = shutdown.changed() => {}
-                _ = tokio::time::sleep(POLL_INTERVAL) => {}
+                changed = shutdown.changed() => if changed.is_err() { break },
+                Some(done) = flight.set.join_next_with_id(), if !flight.set.is_empty() => {
+                    flight.settle(done);
+                }
+                _ = queued.notified() => flight.look = Look::ALL,
+                _ = tokio::time::sleep_until(wake) => {}
             }
         }
+        while flight.set.join_next().await.is_some() {}
         info!("Webhook delivery worker stopped");
+    }
+
+    /// Fill the free slots of the lanes in `look` and start the attempts.
+    async fn claim_into(
+        self: &Arc<Self>,
+        storage: &Arc<Storage>,
+        records: &Arc<Semaphore>,
+        flight: &mut InFlight,
+        look: Look,
+        next_organization_claim: &mut Instant,
+        only: Option<Uuid>,
+    ) -> Result<()> {
+        let platform_room = PLATFORM_IN_FLIGHT.saturating_sub(flight.platform);
+        if look.platform && platform_room > 0 {
+            let busy: Vec<(Uuid, i64)> = flight.per_hook.iter().map(|(h, n)| (*h, *n)).collect();
+            let claims = storage
+                .webhooks()
+                .claim_platform_due(
+                    platform_room as i64,
+                    PLATFORM_IN_FLIGHT_PER_HOOK as i64,
+                    &busy,
+                    only,
+                )
+                .await?;
+            for claim in claims {
+                flight.start(self, storage, records, claim);
+            }
+        }
+        let organization_room = ORG_IN_FLIGHT.saturating_sub(flight.organization);
+        if look.organization && organization_room > 0 {
+            let started = Instant::now();
+            let claims = storage
+                .webhooks()
+                .claim_organization_due(organization_room as i64, only)
+                .await?;
+            *next_organization_claim = started + claim_gap(started.elapsed());
+            for claim in claims {
+                flight.start(self, storage, records, claim);
+            }
+        }
+        Ok(())
     }
 
     /// Spawn [`WebhookService::run_worker`].
@@ -560,7 +770,20 @@ impl WebhookService {
 
 #[cfg(test)]
 mod tests {
-    use super::mask_webhook_url;
+    use super::{claim_gap, mask_webhook_url};
+    use std::time::Duration;
+
+    #[test]
+    fn a_costly_claim_spaces_the_next_and_the_gap_is_bounded() {
+        let us = Duration::from_micros;
+        assert_eq!(claim_gap(us(1_900)), us(1_000), "cheap claims stay prompt");
+        assert_eq!(
+            claim_gap(us(4_500)),
+            us(10_000),
+            "a costly one spaces the next"
+        );
+        assert_eq!(claim_gap(us(200_000)), us(20_000), "a distant database");
+    }
 
     #[test]
     fn a_masked_url_keeps_only_scheme_host_and_port() {

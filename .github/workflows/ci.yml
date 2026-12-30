@@ -1,9 +1,12 @@
 name: CI
 
+# One run per commit: a branch is checked through its pull request, and main on push. A branch without a pull request
+# can be run by hand (workflow_dispatch).
 on:
   push:
-    branches: ['**']
+    branches: [main]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -246,7 +249,8 @@ jobs:
   # goes to the run summary (e2e/reporters/flaky-summary.ts): a person marks a flaky test `test.fixme` with an issue
   # link; nothing is quarantined automatically. The release workflow requires this job to have passed on the tag's commit.
   e2e-full:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    # A run started by hand on main has it too: release.yml fails on a commit whose newest run skipped it.
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     services:

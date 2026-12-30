@@ -21,6 +21,8 @@ env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: -D warnings
 
+# Rust caches are saved on main only. A pull request reads main's caches and could not share its own with another, and
+# those copies pushed the repository past GitHub's 10 GB cache limit.
 jobs:
   fmt:
     runs-on: ubuntu-latest
@@ -44,6 +46,8 @@ jobs:
       - name: Install SAML build libraries
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends pkg-config libssl-dev libxml2-dev libxmlsec1-dev libclang-dev clang
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo clippy --workspace --all-targets -- -D warnings
       # The optional OpenFGA mirror (cargo feature `openfga`).
       - run: cargo clippy -p lullaby-api --all-targets --features openfga -- -D warnings
@@ -76,6 +80,9 @@ jobs:
       - name: Install SAML build libraries and Redis
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends pkg-config libssl-dev libxml2-dev libxmlsec1-dev libclang-dev clang redis-server
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: test
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       # The OpenFGA mirror tests (feature `openfga`) start a real OpenFGA per test
       # (openfga_test_server.rs) and skip without one. Pinned release, checksum-checked.
       - name: Install OpenFGA
@@ -143,6 +150,9 @@ jobs:
       - name: Install SAML build libraries
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends pkg-config libssl-dev libxml2-dev libxmlsec1-dev libclang-dev clang
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: e2e
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: End-to-end
         env:
           LULLABY_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/lullaby_test_e2e
@@ -222,7 +232,11 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends pkg-config libssl-dev libxml2-dev libxmlsec1-dev libclang-dev clang
           sudo apt-get install -y --no-install-recommends redis-server postgresql-client jq
+      # The `e2e` job's cache: it builds the same binary, and this job never runs on main to save its own.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: e2e
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo build -p lullaby-api --bin lullaby
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
@@ -301,6 +315,9 @@ jobs:
           sudo apt-get install -y --no-install-recommends pkg-config libssl-dev libxml2-dev libxmlsec1-dev libclang-dev clang
           sudo apt-get install -y --no-install-recommends redis-server postgresql-client jq
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: e2e
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo build -p lullaby-api --bin lullaby
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
@@ -339,6 +356,8 @@ jobs:
           toolchain: stable
       # rust-cache also caches ~/.cargo/bin, so cargo-audit is reinstalled only on a miss
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo install cargo-audit --locked
       - run: cargo audit
 
@@ -397,7 +416,11 @@ jobs:
       # samael (SAML) links libxmlsec1 and generates its bindings with bindgen.
       - name: Install SAML build libraries
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends pkg-config libssl-dev libxml2-dev libxmlsec1-dev libclang-dev clang
+      # The `test` job's cache, for the same reason: this job never runs on main.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: test
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       # Pinned release, checksum-checked (as OpenFGA is installed in the test job).
       - name: Install oasdiff
         run: |

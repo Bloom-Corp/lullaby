@@ -288,5 +288,7 @@ How the system changes, who agrees to a change, and the checks that keep code an
   name stays an alias for one release.
 - `npm run check:design` passes with no new baseline entries. Fix a violation; don't add it to the baseline.
 - Screenshot baselines change only with a reviewed diff: run `--check`, read the diff images, then `--update`.
+- A full visual run takes about 8 minutes: run it once, recheck what failed with `--visual --check --failed`, and end
+  with one full `--check`.
 - The agent skill is generated: run `node scripts/gen-agent-skill.mjs` from the repository root after changing these
   pages. Never edit `.claude/skills/auth-ui/SKILL.md` by hand.

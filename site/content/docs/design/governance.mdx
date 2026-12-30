@@ -17,6 +17,8 @@ How the system changes, who agrees to a change, and the checks that keep code an
   name stays an alias for one release.
 - `npm run check:design` passes with no new baseline entries. Fix a violation; don't add it to the baseline.
 - Screenshot baselines change only with a reviewed diff: run `--check`, read the diff images, then `--update`.
+- A full visual run takes about 8 minutes: run it once, recheck what failed with `--visual --check --failed`, and end
+  with one full `--check`.
 - The agent skill is generated: run `node scripts/gen-agent-skill.mjs` from the repository root after changing these
   pages. Never edit `.claude/skills/auth-ui/SKILL.md` by hand.
 
@@ -90,13 +92,18 @@ cd web
 # WebKit for Playwright; set the path when it isn't in Playwright's default cache.
 export PLAYWRIGHT_BROWSERS_PATH=/path/to/ms-playwright   # the folder holding webkit-*
 node scripts/shots.mjs --visual --check                  # compare every state, run axe
-node scripts/shots.mjs --visual --check --only console-  # just the states whose name contains this
+node scripts/shots.mjs --visual --check --only console-  # just the states whose name contains this (or a,b,c)
+node scripts/shots.mjs --visual --check --failed         # just the shots that failed before
 node scripts/shots.mjs --visual --update                 # write the baselines
 ```
 
 `--check` fails when a state differs from its baseline in more than 0.3% of its pixels (a pixel differs when a
 channel moves by more than 16), or on a serious or critical axe violation not in `web/tests/visual/axe-known.json`. The
 new shots and red diff images go to `/tmp/visual-shots/`.
+
+A check writes the shots that failed to a list there, one per checkout, and `--failed` takes only those. A shot that differs is
+taken a second time: if it then matches, it is reported as flaky and the run still fails. `--failed` does not replace the
+full run, because a fix can change a state that passed before.
 
 Run it on any change to `web/src/styles/`, `web/src/components/` or branding, and before a release. To update the
 screenshots:

@@ -41,7 +41,10 @@ that, so build from the repository root. Running the server locally: the
 
 CI (`.github/workflows/ci.yml`) runs these on every pull request and on every push to `main`. A branch without a pull
 request, or a pull request with a merge conflict, gets no run (for a branch you can start one with
-`gh workflow run ci.yml --ref <branch>`). Run the ones your change touches before you open it:
+`gh workflow run ci.yml --ref <branch>`). A pull request that changes only the website, docs or deploy files skips
+clippy, the browser suite, the image build, the end-to-end job and the OpenAPI comparison, and one that also changes
+`packages/` skips the first three (the `changes` job lists the paths); `main` runs everything. Run the ones your change
+touches before you open it:
 
 ```sh
 cargo fmt --all --check

@@ -165,18 +165,19 @@ jobs:
 
   # The browser suite (web/e2e, docs/designs/flows-and-contracts.md section 5): a real Lullaby built from this commit,
   # Postgres and Redis, and Playwright. A separate job from `e2e` because sharding that one would run scripts/e2e.sh
-  # and scripts/smoke.sh four times. Pull requests: Chromium at desktop width and WebKit at phone width, 4 shards.
+  # and scripts/smoke.sh twice. Pull requests: Chromium at desktop width and WebKit at phone width, 2 shards (each
+  # shard pays the same setup, and one job would pass the 10-minute target of section 5.3).
   browser-pr:
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
-    # A shard takes 14-17 minutes on a normal run, nearly all of it setup: apt fetching Playwright's system libraries
-    # (about 170 MB) from the Ubuntu mirror takes 8-10 of them. The suite itself takes 1-2 minutes. The limit only stops
-    # a hung job, so it leaves room for a slow mirror.
+    # A shard takes about 8 minutes on a normal run, more than half of it setup, and longer when the Ubuntu mirror is
+    # slow to serve Playwright's system libraries (about 170 MB). The limit only stops a hung job, so it leaves room for
+    # that.
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4]
+        shard: [1, 2]
     services:
       postgres:
         image: postgres:16
@@ -239,8 +240,8 @@ jobs:
         with:
           path: ~/apt-archives
           key: apt-browser-pr-${{ steps.apt-dir.outputs.image }}
-      - name: Browser suite (pull request matrix, shard ${{ matrix.shard }} of 4)
-        run: cd web && E2E_MATRIX=pr npm run e2e -- --shard=${{ matrix.shard }}/4
+      - name: Browser suite (pull request matrix, shard ${{ matrix.shard }} of 2)
+        run: cd web && E2E_MATRIX=pr npm run e2e -- --shard=${{ matrix.shard }}/2
       - name: Traces and screenshots of failures
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

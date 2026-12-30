@@ -739,7 +739,7 @@ signs in against a real server, never a mock:
   phone projects use `Pixel 7` (Chromium) and `iPhone 14` (WebKit), and a 390×844 viewport for Firefox, which has no
   `isMobile`.
 - **Pull requests:** Chromium at desktop width and WebKit at phone width. That covers Chrome-family desktop browsers
-  and iPhone Safari's engine. Target: under 10 minutes with 4 shards, so a pull request gets its answer before the
+  and iPhone Safari's engine. Target: under 10 minutes with 2 shards, so a pull request gets its answer before the
   author has moved on.
 - **Main:** Chromium, Firefox and WebKit at both widths. Target: under 30 minutes, the longest wait a merge can
   cost without people starting to work around it.
@@ -1029,7 +1029,7 @@ and `css.rs` is at `CONTRACT_VERSION` 2.
 | Risk | Impact | Mitigation | Where |
 |---|---|---|---|
 | A flaky browser suite blocks every pull request and release | Work stalls; people learn to ignore failures | Retries on `main` only; Playwright's flaky report on each run; a person marks `test.fixme` with an issue link; a release requires no CUJ spec marked `fixme` | §5.3 |
-| CI time grows with the matrix | Slow pull requests | PR subset with 4 shards (≤ 10 min); full matrix on main (≤ 30 min) | §5.3 |
+| CI time grows with the matrix | Slow pull requests | PR subset with 2 shards (≤ 10 min); full matrix on main (≤ 30 min) | §5.3 |
 | Metric cardinality | `/metrics` grows without bound | `route` from the declared route record, `outcome` from `ErrorCode`; `client` is a registered `client_id`, `dynamic` or `none` | §6.1 |
 | Collision with the design-system build | Conflicting rewrites of `UniversalLogin.tsx` | The fixed order of work | §9 |
 | The pre-1.0 error-shape change | First-party clients break | auth-client reads both shapes until 0.6.0; the first integrator reads codes before its move ships; each batch ships server and web together | §3.4 |
@@ -1625,11 +1625,11 @@ items 11 and 12 land in one pull request.
 #### 32. `.github/workflows/ci.yml` (Modify); `.github/workflows/release.yml` (Modify)
 *   **Type / Scope:** CI for the browser suite.
 *   **Proposed Changes:**
-    - A new job, `browser-pr`, runs with `if: github.event_name == 'pull_request'`, on Node 22, with 4 shards
-      (`--shard=${{ matrix.shard }}/4`). Its steps: a Postgres service, `sudo apt-get install -y --no-install-recommends
+    - A new job, `browser-pr`, runs with `if: github.event_name == 'pull_request'`, on Node 22, with 2 shards
+      (`--shard=${{ matrix.shard }}/2`). Its steps: a Postgres service, `sudo apt-get install -y --no-install-recommends
       redis-server postgresql-client jq`, the Rust toolchain and cache, `cd web && npm ci`,
       `npx playwright install --with-deps chromium webkit`, then `E2E_MATRIX=pr npm run e2e`. It is a separate job
-      because sharding the existing `e2e` job would run `scripts/e2e.sh` and `scripts/smoke.sh` four times.
+      because sharding the existing `e2e` job would run `scripts/e2e.sh` and `scripts/smoke.sh` twice.
     - A new job, `e2e-full`, runs with `if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'`,
       installs all three browsers and runs `E2E_MATRIX=full npm run e2e`. Playwright retries once on `main` only, and its flaky
       report is posted to the run summary.

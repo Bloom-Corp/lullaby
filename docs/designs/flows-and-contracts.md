@@ -1630,6 +1630,9 @@ items 11 and 12 land in one pull request.
       redis-server postgresql-client jq`, the Rust toolchain and cache, `cd web && npm ci`,
       `npx playwright install --with-deps chromium webkit`, then `E2E_MATRIX=pr npm run e2e`. It is a separate job
       because sharding the existing `e2e` job would run `scripts/e2e.sh` and `scripts/smoke.sh` twice.
+      A pull request that touches only website, docs, deploy (not `deploy/openfga/`) or `packages/` files skips
+      `browser-pr`, `clippy` and the image build; without `packages/` it also skips `e2e` and `oasdiff` (the `changes`
+      job). Pushes to `main` skip nothing.
     - A new job, `e2e-full`, runs with `if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'`,
       installs all three browsers and runs `E2E_MATRIX=full npm run e2e`. Playwright retries once on `main` only, and its flaky
       report is posted to the run summary.

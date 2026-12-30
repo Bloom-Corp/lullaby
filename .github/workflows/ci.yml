@@ -24,6 +24,39 @@ env:
 # Rust caches are saved on main only. A pull request reads main's caches and could not share its own with another, and
 # those copies pushed the repository past GitHub's 10 GB cache limit.
 jobs:
+  # Which of the slow jobs a pull request needs. `app`: clippy, browser-pr and docker. `client`: e2e and oasdiff.
+  # A pull request that changes only the files listed below skips them; any other path runs everything. Those jobs run
+  # unless this one says 'false', so they also run on main, on a run started by hand, and when this job fails.
+  # `test`, `fmt`, `web`, `site` and the rest always run: the Rust tests read the docs, contracts and OpenAPI files.
+  changes:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      app: ${{ steps.paths.outputs.app }}
+      client: ${{ steps.paths.outputs.client }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+      - id: paths
+        run: |
+          # HEAD is GitHub's merge of the pull request into its base, so HEAD^1 is the base. --no-renames lists both
+          # sides of a moved file.
+          files=$(git diff --no-renames --name-only HEAD^1 HEAD)
+          app=false
+          client=false
+          while IFS= read -r file; do
+            case "$file" in
+              # The image copies the OpenFGA model and the tests of the OpenFGA mirror use it.
+              deploy/openfga/*) app=true client=true ;;
+              site/* | docs/* | deploy/* | CHANGELOG.md | THIRD_PARTY_LICENSES.md | SECURITY.md | .coderabbit.yaml) ;;
+              packages/*) client=true ;;
+              *) app=true client=true ;;
+            esac
+          done <<< "$files"
+          printf 'app=%s\nclient=%s\n' "$app" "$client" | tee -a "$GITHUB_OUTPUT"
+
   fmt:
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -35,6 +68,8 @@ jobs:
       - run: cargo fmt --all --check
 
   clippy:
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.app != 'false' }}
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
@@ -119,6 +154,8 @@ jobs:
   e2e:
     # The real lullaby server process against a throwaway database and Redis: the TypeScript
     # client round trip (scripts/e2e.sh) and the curl smoke test (scripts/smoke.sh).
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.client != 'false' }}
     runs-on: ubuntu-latest
     timeout-minutes: 25
     services:
@@ -178,7 +215,8 @@ jobs:
   # and scripts/smoke.sh twice. Pull requests: Chromium at desktop width and WebKit at phone width, 2 shards (each
   # shard pays the same setup, and one job would pass the 10-minute target of section 5.3).
   browser-pr:
-    if: github.event_name == 'pull_request'
+    needs: changes
+    if: ${{ !cancelled() && github.event_name == 'pull_request' && needs.changes.outputs.app != 'false' }}
     runs-on: ubuntu-latest
     # A shard takes about 8 minutes on a normal run, more than half of it setup, and longer when the Ubuntu mirror is
     # slow to serve Playwright's system libraries (about 170 MB). The limit only stops a hung job, so it leaves room for
@@ -403,7 +441,8 @@ jobs:
   # contracts/deprecations.toml (contracts_tests writes target/oasdiff-ignore.txt from it).
   # A push has no base, so this runs on pull requests only.
   oasdiff:
-    if: github.event_name == 'pull_request'
+    needs: changes
+    if: ${{ !cancelled() && github.event_name == 'pull_request' && needs.changes.outputs.client != 'false' }}
     runs-on: ubuntu-latest
     timeout-minutes: 25
     env:
@@ -520,6 +559,8 @@ jobs:
   # and uploads the full result to code scanning. The release workflow pushes a multi-platform image straight to the
   # registry, so it cannot scan before pushing; this scan of the same Dockerfile is the gate.
   docker:
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.app != 'false' }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
     permissions:

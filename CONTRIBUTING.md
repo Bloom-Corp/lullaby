@@ -39,8 +39,9 @@ that, so build from the repository root. Running the server locally: the
 
 ## Checks
 
-CI (`.github/workflows/ci.yml`) runs these on every push and pull request. Run the ones your change touches before you
-open it:
+CI (`.github/workflows/ci.yml`) runs these on every pull request and on every push to `main`. A branch without a pull
+request, or a pull request with a merge conflict, gets no run (for a branch you can start one with
+`gh workflow run ci.yml --ref <branch>`). Run the ones your change touches before you open it:
 
 ```sh
 cargo fmt --all --check

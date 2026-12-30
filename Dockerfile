@@ -3,6 +3,7 @@
 #   docker build -t lullaby .
 #   docker build --build-arg CARGO_FEATURES=openfga -t lullaby .   # with the OpenFGA mirror
 #   docker build --build-arg RUN_CHECKS=0 -t lullaby .             # skip fmt/clippy/tests (local try-out)
+#   docker build --build-arg RUN_CHECKS=tests -t lullaby .         # the release-mode tests only (CI's pull requests)
 # Base images are pinned by the digest of their multi-arch index (the tag stays for reading); Dependabot's docker
 # ecosystem moves tag and digest together.
 # Example stack: deploy/docker-compose.yml. Configuration: site/content/docs/getting-started/configuration.mdx.
@@ -78,15 +79,18 @@ ENV LULLABY_GIT_SHA=${REVISION}
 # The checks gate the image: formatting, clippy with warnings as errors, and the test suite. With
 # no LULLABY_TEST_DATABASE_URL the database-backed tests skip, so this runs the unit tests; the
 # full suite needs PostgreSQL (see README). A failing check fails the build, so a deployment keeps
-# the container it already runs. Tests build in the release profile so the binary below reuses
-# their compiled dependencies. The cache mounts keep the registry and target directory between
-# builds on the same builder; the binary is copied out of the cache into the image.
+# the container it already runs. RUN_CHECKS=tests runs only the tests, for a build whose other
+# checks run beside it (CI on a pull request). Tests build in the release profile so the binary
+# below reuses their compiled dependencies. The cache mounts keep the registry and target directory
+# between builds on the same builder; the binary is copied out of the cache into the image.
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/app/target \
     if [ "$RUN_CHECKS" = "1" ]; then \
       cargo fmt --all --check \
-      && cargo clippy --workspace --all-targets -- -D warnings \
-      && cargo test --workspace --release; \
+      && cargo clippy --workspace --all-targets -- -D warnings; \
+    fi \
+    && if [ "$RUN_CHECKS" = "1" ] || [ "$RUN_CHECKS" = "tests" ]; then \
+      cargo test --workspace --release; \
     fi \
     && cargo build --release --bin lullaby ${CARGO_FEATURES:+--features "$CARGO_FEATURES"} \
     && cp /app/target/release/lullaby /usr/local/bin/lullaby

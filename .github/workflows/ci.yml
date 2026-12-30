@@ -503,7 +503,9 @@ jobs:
       security-events: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - run: docker build -t lullaby:ci .
+      # On a pull request the fmt, clippy and web jobs above are the same checks, so the image build runs only its
+      # release-mode tests. On main it runs them all, as release.yml does.
+      - run: docker build --build-arg RUN_CHECKS=${{ github.event_name == 'pull_request' && 'tests' || '1' }} -t lullaby:ci .
       - name: Scan the image (CRITICAL and HIGH with a fix fail the job)
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:

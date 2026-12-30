@@ -24,7 +24,10 @@
 //   node scripts/shots.mjs --visual --check     fails when a state differs from its baseline by more than 0.3% of
 //                                              its pixels; the new shot and a diff image go to /tmp/visual-shots/
 //   node scripts/shots.mjs --visual --update    writes the baselines (review the diff images first)
-//   node scripts/shots.mjs --visual --only console-   just the states whose name contains this
+//   node scripts/shots.mjs --visual --only console-   just the states whose name contains this (or one of a,b,c)
+//   node scripts/shots.mjs --visual --check --failed  just the shots that failed before (<out>/failed-*.json)
+// A check takes a differing shot a second time: one that then matches is reported as flaky, and still fails. While
+// fixing, use --failed; end with one full --check.
 // A state may carry `check(page)` (tests/visual/checks.mjs): the primary's fill, the soft and outline text and the corners,
 // read from the computed styles; a problem it returns fails the run.
 // MOCK_BRAND=acme runs with a custom deployment brand ("Acme", navy, split layout); /universal-login?client_id=acme-web
@@ -46,6 +49,7 @@ import { brandAsset, brandHead } from './mocks/branding.mjs'
 import { signinRoutes } from './mocks/signin.mjs'
 import { states as visualStates } from '../tests/visual/states.mjs'
 import { VISUAL_DATE } from './mocks/clock.mjs'
+import { failedName, mergeFailed, selectStates, shotKey } from './visual-rerun.mjs'
 
 const webRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 
@@ -53,13 +57,14 @@ const visualDir = path.join(webRoot, 'tests/visual')
 const DIFF_LIMIT = 0.003
 
 function parseArgs(argv) {
-  const opts = { name: 'lullaby', widths: [1280, 768], schemes: ['light', 'dark'], height: 900, full: true, out: '', click: [], routes: [], visual: null, only: '' }
+  const opts = { name: 'lullaby', widths: [1280, 768], schemes: ['light', 'dark'], height: 900, full: true, out: '', click: [], routes: [], visual: null, only: [], failed: false }
   for (let i = 0; i < argv.length; i += 1) {
     const a = argv[i]
     if (a === '--visual') opts.visual ??= 'check'
     else if (a === '--check') opts.visual = 'check'
     else if (a === '--update') opts.visual = 'update'
-    else if (a === '--only') opts.only = argv[++i]
+    else if (a === '--only') opts.only = argv[++i].split(',').filter(Boolean)
+    else if (a === '--failed') opts.failed = true
     else if (a === '--name') opts.name = argv[++i]
     else if (a === '--widths') opts.widths = argv[++i].split(',').map(Number)
     else if (a === '--schemes') opts.schemes = argv[++i].split(',')
@@ -69,6 +74,10 @@ function parseArgs(argv) {
     else if (a === '--no-full') opts.full = false
     else if (a.startsWith('--')) throw new Error(`unknown option ${a}`)
     else opts.routes.push(a)
+  }
+  if (opts.failed) {
+    if (opts.visual === 'update') throw new Error('--failed only checks: update with --only <states>')
+    opts.visual = 'check'
   }
   if (opts.visual) {
     if (!argv.includes('--widths')) opts.widths = [1280, 390]
@@ -159,7 +168,17 @@ function freePort() {
 }
 
 const opts = parseArgs(process.argv.slice(2))
-const chosenStates = opts.visual ? visualStates.filter((st) => !opts.only || st.name.includes(opts.only)) : []
+const failedFile = path.join(opts.out, failedName(webRoot))
+const previousFailed = opts.visual === 'check' && existsSync(failedFile) ? JSON.parse(await readFile(failedFile, 'utf8')) : []
+let onlyShots = null // --failed: the shots to take
+if (opts.failed) {
+  if (!previousFailed.length) throw new Error(`${failedFile} lists no failures: run --visual --check`)
+  onlyShots = new Set(previousFailed.map((f) => shotKey(f.state, f.width, f.scheme)))
+  opts.widths = [...new Set(previousFailed.map((f) => f.width))]
+  opts.schemes = [...new Set(previousFailed.map((f) => f.scheme))]
+}
+const chosenStates = opts.visual ? selectStates(visualStates, opts.only, opts.failed ? previousFailed : null) : []
+if (opts.visual && !chosenStates.length) throw new Error('no state to run')
 const stateOf = new Map()
 const routes = opts.visual
   ? chosenStates.map((st) => { const r = { ...parseRoute(`${st.url}@${st.role}`), slug: st.name }; stateOf.set(r, st); return r })
@@ -182,6 +201,10 @@ process.on('SIGTERM', () => void shutdown(143))
 const unmocked = new Set()
 const problems = []
 const failures = []
+const flaky = []
+const taken = new Set() // the visual shots this run took, by shotKey
+const failedNow = new Map() // those that failed, for that list
+const retakes = new Map() // shotKey → what the first take of a differing shot showed
 let current = null // the visual state the open page belongs to (its `api` and `hold`)
 const axeKnown = opts.visual && existsSync(path.join(visualDir, 'axe-known.json'))
   ? new Set(JSON.parse(await readFile(path.join(visualDir, 'axe-known.json'), 'utf8')))
@@ -210,6 +233,11 @@ try {
       const localeOf = (r) => stateOf.get(r)?.locale ?? 'en'
       for (const key of new Set(routes.map((r) => `${r.role}|${localeOf(r)}`))) {
         const [role, locale] = key.split('|')
+        // A differing shot is pushed back onto this list, to be taken once more.
+        const queue = routes.filter(
+          (x) => x.role === role && localeOf(x) === locale && (!onlyShots || onlyShots.has(shotKey(x.slug, width, scheme))),
+        )
+        if (!queue.length) continue
         const context = await browser.newContext({
           viewport: { width, height: opts.height },
           colorScheme: scheme,
@@ -263,7 +291,10 @@ try {
           return route.continue()
         })
 
-        for (const r of routes.filter((x) => x.role === role && localeOf(x) === locale)) {
+        for (const r of queue) {
+          const key = shotKey(r.slug, width, scheme)
+          const firstTake = retakes.get(key)
+          const before = failures.length + flaky.length
           current = stateOf.get(r) ?? null
           const page = await context.newPage()
           const label = `${current?.name ?? r.url} [${role} ${width} ${scheme}${locale === 'en' ? '' : ` ${locale}`}]`
@@ -309,8 +340,10 @@ try {
           }
           if (opts.visual) {
             const shotName = `${current.name}-${width}-${scheme}.png`
-            const shot = await page.screenshot({ path: path.join(opts.out, shotName) })
-            written.push(path.join(opts.out, shotName))
+            taken.add(key)
+            const shotFile = path.join(opts.out, firstTake ? shotName.replace('.png', '.retake.png') : shotName)
+            const shot = await page.screenshot({ path: shotFile })
+            if (!firstTake) written.push(shotFile)
             for (const v of await axeViolations(page).catch((e) => [`axe-error: ${e.message}`])) {
               const id = `${current.name}-${scheme} ${v}`
               axeSeen.add(id)
@@ -324,10 +357,14 @@ try {
               failures.push(`${label} has no baseline (run --update)`)
             } else {
               const cmp = await comparePngs(page, await readFile(baseline), shot)
-              if (cmp.ratio > DIFF_LIMIT || cmp.sized) {
+              const differs = cmp.ratio > DIFF_LIMIT || cmp.sized
+              const found = `${label} differs from its baseline: ${(cmp.ratio * 100).toFixed(2)}% of pixels${cmp.sized ? ', and its size' : ''}`
+              if (differs && !firstTake) {
                 await writeFile(path.join(opts.out, shotName.replace('.png', '.diff.png')), Buffer.from(cmp.diff, 'base64'))
-                failures.push(`${label} differs from its baseline: ${(cmp.ratio * 100).toFixed(2)}% of pixels${cmp.sized ? ', and its size' : ''}`)
-              }
+                retakes.set(key, found)
+                queue.push(r)
+              } else if (differs) failures.push(found)
+              else if (firstTake) flaky.push(`${firstTake}, then matched on a retake`)
             }
           } else {
             const file = path.join(opts.out, `${r.slug}-${role}-${width}-${scheme}.png`)
@@ -335,6 +372,7 @@ try {
             written.push(file)
           }
           await page.close()
+          if (opts.visual && failures.length + flaky.length > before) failedNow.set(key, { state: r.slug, width, scheme })
         }
         await context.close()
       }
@@ -346,14 +384,22 @@ try {
   if (unmocked.size) console.log(`\nUnmocked API requests (answered 404; add them to scripts/mocks/):\n${[...unmocked].map((u) => `  ${u}`).join('\n')}`)
   if (problems.length) console.log(`\nProblems:\n${[...new Set(problems)].map((p) => `  ${p}`).join('\n')}`)
   await writeFile(path.join(opts.out, 'summary.txt'), `${written.join('\n')}\n`)
-  if (opts.visual === 'update' && !opts.only) {
+  if (opts.visual === 'update' && !opts.only.length) {
     await writeFile(path.join(visualDir, 'axe-known.json'), `${JSON.stringify([...axeSeen].sort(), null, 2)}\n`)
     console.log(`\nBaselines written to ${path.join(visualDir, 'baselines')}; axe-known.json lists ${axeSeen.size} known violations.`)
   }
-  if (failures.length) {
-    console.log(`\nFailures:\n${failures.map((f) => `  ${f}`).join('\n')}`)
+  if (opts.visual === 'check') {
+    const names = visualStates.map((st) => st.name)
+    await writeFile(failedFile, `${JSON.stringify(mergeFailed(previousFailed, taken, [...failedNow.values()], names), null, 2)}\n`)
+  }
+  // A retaken shot runs its checks twice: each finding is printed once.
+  if (failures.length) console.log(`\nFailures:\n${[...new Set(failures)].map((f) => `  ${f}`).join('\n')}`)
+  if (flaky.length) console.log(`\nFlaky (still a failure):\n${flaky.map((f) => `  ${f}`).join('\n')}`)
+  if (failures.length || flaky.length) {
+    if (opts.visual === 'check') console.log(`\nRecheck these alone with --visual --check --failed, then run one full --check.`)
     await shutdown(opts.visual === 'check' ? 1 : 0)
   }
+  if (opts.failed) console.log('\nThe failed shots pass now. Finish with one full --check.')
   await shutdown(0)
 } catch (err) {
   console.error(err)

@@ -18,8 +18,36 @@ concurrency:
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
+  # A pull request that changes no analysed code (docs, website text, lockfiles) skips the Rust analysis, about 10
+  # minutes. One that changes JavaScript, TypeScript, HTML or a workflow keeps it, though its Rust is the same as on main:
+  # with a language missing, code scanning compares no alerts for the pull request, so a new one there would go unseen.
+  # Pushes to main and the weekly run analyse all three languages, and so does a pull request when this job fails.
+  changes:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      languages: ${{ steps.paths.outputs.languages }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+      - id: paths
+        run: |
+          # HEAD is GitHub's merge of the pull request into its base, so HEAD^1 is the base. --no-renames lists both
+          # sides of a moved file.
+          files=$(git diff --no-renames --name-only HEAD^1 HEAD)
+          languages='["javascript-typescript","actions"]'
+          if grep -qE '^crates/|\.rs$|(^|/)(Cargo\.(toml|lock)|rust-toolchain(\.toml)?)$|(^|/)\.cargo/|\.(js|jsx|ts|tsx|mjs|cjs|mts|cts|html|htm|vue|yml|yaml)$' <<< "$files"; then
+            languages='["rust","javascript-typescript","actions"]'
+          fi
+          echo "languages=$languages" | tee -a "$GITHUB_OUTPUT"
+
   analyze:
     name: Analyze (${{ matrix.language }})
+    needs: changes
+    # Also when `changes` was skipped (main, the weekly run) or failed.
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -28,7 +56,7 @@ jobs:
       fail-fast: false
       matrix:
         # build-mode none: CodeQL reads the source without compiling it, so no SAML libraries are needed.
-        language: [rust, javascript-typescript, actions]
+        language: ${{ fromJSON(needs.changes.outputs.languages || '["rust","javascript-typescript","actions"]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5

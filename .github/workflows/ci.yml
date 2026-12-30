@@ -24,6 +24,7 @@ env:
 jobs:
   fmt:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@1961bfc0c4a8bf07e0a0c98e1e2459c642ea70a0 # the 1.95.0 branch: this commit installs Rust 1.95.0
@@ -33,6 +34,7 @@ jobs:
 
   clippy:
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@1961bfc0c4a8bf07e0a0c98e1e2459c642ea70a0 # the 1.95.0 branch: this commit installs Rust 1.95.0
@@ -48,6 +50,7 @@ jobs:
 
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 40
     services:
       postgres:
         image: postgres:16
@@ -110,6 +113,7 @@ jobs:
     # The real lullaby server process against a throwaway database and Redis: the TypeScript
     # client round trip (scripts/e2e.sh) and the curl smoke test (scripts/smoke.sh).
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     services:
       postgres:
         image: postgres:16
@@ -325,6 +329,7 @@ jobs:
 
   audit:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # Only builds the cargo-audit tool, which may need a newer Rust than the project's 1.95.
@@ -339,6 +344,7 @@ jobs:
   # Licences, banned crates and sources (deny.toml). Advisories stay with the audit job above.
   deny:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
@@ -347,6 +353,7 @@ jobs:
 
   web:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     defaults:
       run:
         working-directory: web
@@ -378,6 +385,7 @@ jobs:
   oasdiff:
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     env:
       BASE_SHA: ${{ github.event.pull_request.base.sha }}
     steps:
@@ -445,6 +453,7 @@ jobs:
   # exports of each entry point against contracts/auth-client.txt (scripts/check-dist.mjs).
   auth-client:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     defaults:
       run:
         working-directory: packages/auth-client
@@ -467,6 +476,7 @@ jobs:
   # .github/workflows/site.yml publishes it from main.
   site:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     defaults:
       run:
         working-directory: site
@@ -487,6 +497,7 @@ jobs:
   # registry, so it cannot scan before pushing; this scan of the same Dockerfile is the gate.
   docker:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     permissions:
       contents: read
       security-events: write
@@ -513,6 +524,7 @@ jobs:
   attribution:
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
